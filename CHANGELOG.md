@@ -62,6 +62,8 @@ project follows semantic versioning.
 - ClamAV installed while the app is open is found without a restart.
 
 ### Removed
+- The old AI rulebook files for Claude, Cline, Cursor, OpenCode, Windsurf and
+  GitHub Copilot.
 - Unused API routes `/api/scan` (POST), `/api/actions/realtime` and
   `/api/actions/restart-clamd`, the `cors` package, and unused Rust crates.
 
