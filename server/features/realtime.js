@@ -6,10 +6,12 @@ import os from "node:os";
 import { runCmd } from "../shared/exec.js";
 import { clamscanBin, QUARANTINE_DIR } from "../shared/environment.js";
 import { spawnTracked } from "../shared/child-processes.js";
-import { isInside, withoutNestedPaths } from "../shared/paths.js";
+import { isInside, realPath, withoutNestedPaths } from "../shared/paths.js";
 import { createAsyncRouter } from "../shared/async-router.js";
 import { databaseArgs } from "./clamscan-args.js";
+import { recordQuarantined } from "./quarantine-records.js";
 import { parseScanOutputLine } from "./scan-output.js";
+import { getSettings, isExcluded, onSettingsChange } from "./settings.js";
 
 export const router = createAsyncRouter();
 
@@ -21,7 +23,7 @@ const SETTLE_MS = 500;
 const TRUST_RESTORED_MS = 60_000;
 
 const SKIPPED_EXTENSIONS = new Set([".log", ".tmp", ".swp", ".lock", ".pid", ".sock"]);
-const SKIPPED_DIRS = [QUARANTINE_DIR, "/proc", "/sys", "/dev"];
+const SKIPPED_DIRS = ["/proc", "/sys", "/dev"];
 /** Folders clamscan unpacks archives into; scanning those would never end. */
 const CLAMSCAN_TEMP = /-scantemp\.|(^|[\\/])clamav-[0-9a-f]{16,}/;
 
@@ -122,7 +124,10 @@ async function scanFile(filePath) {
   try {
     await fs.mkdir(QUARANTINE_DIR, { recursive: true });
     const args = ["-v", "--stdout", "--no-summary", `--move=${QUARANTINE_DIR}`, ...databaseArgs(), filePath];
-    result = classifyRealtimeResult(await runCmd(clamscanBin(), args, { timeout: SCAN_TIMEOUT_MS }));
+    const run = await runCmd(clamscanBin(), args, { timeout: SCAN_TIMEOUT_MS });
+    result = classifyRealtimeResult(run);
+    const moved = run.stdout.split(/\r?\n/).map(parseScanOutputLine).find((line) => line?.kind === "moved");
+    if (moved) await recordQuarantined([{ quarantinedAs: moved.detail, threat: result.detail, file: filePath }]);
   } catch (error) {
     result = { status: "error", detail: String(error).slice(0, 200) };
   }
@@ -149,7 +154,9 @@ export function shouldSkipRealtimePath(filePath) {
   return (
     SKIPPED_EXTENSIONS.has(path.extname(filePath).toLowerCase()) ||
     CLAMSCAN_TEMP.test(filePath) ||
-    SKIPPED_DIRS.some((dir) => isInside(dir, filePath))
+    path.basename(filePath).startsWith(".clamav-gui-") ||
+    isExcluded(filePath) ||
+    [QUARANTINE_DIR, realPath(QUARANTINE_DIR), ...SKIPPED_DIRS].some((dir) => isInside(dir, filePath))
   );
 }
 
@@ -171,6 +178,11 @@ function defaultWatchDirs() {
   if (process.platform === "darwin") dirs.push(path.join(home, "Applications"));
   dirs.push(process.platform === "win32" ? os.tmpdir() : "/tmp");
   return dirs.filter(isDirectory);
+}
+
+function watchDirs() {
+  const chosen = getSettings().watchedFolders?.filter(isDirectory) ?? [];
+  return chosen.length ? chosen : defaultWatchDirs();
 }
 
 function isDirectory(dir) {
@@ -236,7 +248,7 @@ function openWatcher(dirs) {
 
 function start(requestedDirs) {
   if (monitor.running) return { ok: false, error: "Already running" };
-  const dirs = withoutNestedPaths(requestedDirs ?? defaultWatchDirs());
+  const dirs = withoutNestedPaths((requestedDirs ?? watchDirs()).map(realPath));
   if (!dirs.length) return { ok: false, error: "No valid directories to watch" };
   const { method, handle } = openWatcher(dirs);
   if (!handle) return { ok: false, error: "No file watching backend available" };
@@ -252,7 +264,7 @@ function start(requestedDirs) {
     startedAt: Date.now(),
     error: null,
   });
-  pushEvent({ status: "info", detail: `Real-time monitoring started (${method}, ${dirs.length} dirs)` });
+  pushEvent({ status: "info", detail: `Started watching ${dirs.length} folder${dirs.length === 1 ? "" : "s"}` });
   return { ok: true, method, dirs };
 }
 
@@ -277,8 +289,15 @@ function stop(error = null) {
   return { ok: true };
 }
 
+onSettingsChange((next, previous) => {
+  const changed = JSON.stringify(next.watchedFolders) !== JSON.stringify(previous.watchedFolders);
+  if (!changed || !monitor.running) return;
+  stop();
+  start();
+});
+
 router.get("/api/realtime/status", (_req, res) => {
-  res.json(rtSnapshot());
+  res.json({ ...rtSnapshot(), folders: watchDirs() });
 });
 
 router.post("/api/realtime/start", (req, res) => {

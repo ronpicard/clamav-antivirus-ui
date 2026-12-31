@@ -5,23 +5,30 @@ Source of truth for product, runtime, and build requirements of
 
 ## Functional
 
-- The desktop app MUST surface ClamAV daemon, definitions, scanner,
-  firewall, real-time monitor, and DNS status on one Status page.
+- The Overview MUST say whether the computer is protected and, for every
+  problem it reports, offer the action that fixes it.
 - The desktop app MUST run on macOS (10.15+), Windows 10+, and Linux
   (Debian/Ubuntu-class distros via `.deb` / `.AppImage`).
 - The app MUST NOT replace ClamAV — it MUST only orchestrate the user's
   installed ClamAV tools and OS facilities.
 - Real-time folder monitoring SHOULD be controllable from both the
-  Status page shortcut and the Real-time tab.
+  Overview and the Real-time page, and the watched folders MUST be the
+  user's choice.
 - Scans SHOULD show live progress and an ETA, and MUST report how many
   files were quarantined and how many could not be read.
 - The app MUST NOT report the device as protected when no virus
   definitions are installed.
 - The app MUST NOT overwrite user files when restoring from quarantine, and
   MUST NOT write a crontab or config file it failed to read or back up.
+- Quarantined files MUST keep their threat name and original location, and
+  SHOULD be restored there.
+- Trusted files MUST be skipped by scans and real-time protection. The app
+  MUST NOT let the whole home folder be trusted.
 - DNS controls SHOULD support presets (OpenDNS / Google / Cloudflare /
   family-safe variants) plus custom and DHCP.
-- Schedules MUST use cron presets and a raw editor on macOS / Linux.
+- Schedules MUST be creatable, movable and pausable without cron syntax on
+  macOS / Linux, and scheduled scans MUST quarantine what they find.
+- Settings MUST offer light, dark and system themes.
 - Settings MUST allow optional auto-start of real-time monitoring,
   daemon, and default cron jobs on app open. Each is attempted once per
   launch.
@@ -97,7 +104,7 @@ Source of truth for product, runtime, and build requirements of
 - **CI on `main`** must build green on `macos-latest`, `ubuntu-latest`, and
   `windows-latest` (`.github/workflows/ci.yml`). This validates resource
   staging, `cargo clippy --locked`, the test suites (`make test`: script
-  tests, Node helper tests, Rust unit and integration tests), and a real Tauri bundle
+  tests, client tests, Node helper tests, Rust unit and integration tests), and a real Tauri bundle
   on every OS.
 - **macOS smoke** (manual): `make dev` → `/api/health`, DNS, firewall, daemon,
   real-time monitor endpoints all return `200` with populated payloads.

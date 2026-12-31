@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import express from "express";
 
+import { router as browseRouter } from "./features/browse.js";
 import { router as clamdServiceRouter } from "./features/clamd-service.js";
 import { router as configRouter } from "./features/config.js";
 import { router as cronRouter } from "./features/cron.js";
@@ -13,6 +14,7 @@ import { router as installRouter } from "./features/install.js";
 import { router as quarantineRouter } from "./features/quarantine.js";
 import { router as realtimeRouter } from "./features/realtime.js";
 import { router as scanRouter } from "./features/scan.js";
+import { router as settingsRouter } from "./features/settings.js";
 import { BIND_HOST, PORT, QUARANTINE_DIR, SCAN_ROOT, clientDist } from "./shared/environment.js";
 import { exitWithParent } from "./shared/child-processes.js";
 import { requireLocalOrigin } from "./shared/local-origin-guard.js";
@@ -35,6 +37,8 @@ app.use(
   quarantineRouter,
   cronRouter,
   realtimeRouter,
+  settingsRouter,
+  browseRouter,
 );
 
 app.use("/api", (_req, res) => {

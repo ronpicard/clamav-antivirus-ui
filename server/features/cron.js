@@ -4,8 +4,13 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { createAsyncRouter } from "../shared/async-router.js";
 import { bashSingleQuote } from "../shared/elevate.js";
-import { SAFE_CWD, SCAN_ROOT, clamdscanBin, freshclamBin } from "../shared/environment.js";
+import { QUARANTINE_DIR, SAFE_CWD, SCAN_ROOT, clamscanBin, freshclamBin } from "../shared/environment.js";
 import { runCmd } from "../shared/exec.js";
+import { tailString } from "../shared/sse.js";
+import { databaseArgs, exclusionArgs } from "./clamscan-args.js";
+import { recordQuarantined } from "./quarantine-records.js";
+import { parseScanOutputLine } from "./scan-output.js";
+import { resolveCustomScanTarget, standardScanDirs } from "./scan-targets.js";
 
 export const router = createAsyncRouter();
 
@@ -17,18 +22,45 @@ function crontabArgv(rest) {
   return isRoot ? ["-u", CRON_USER, ...rest] : rest;
 }
 
-/** Indices of real job lines: not blank, not comments, not `NAME=value`. */
+/** Puts a job on hold without losing it: to cron the line is a comment. */
+const PAUSED = "#PAUSED# ";
+const APP_COMMENT = /^#\s*ClamAV Control(?::\s*(.*))?/;
+
+/** Indices of real job lines (paused ones included): not blank, not comments, not `NAME=value`. */
 export function jobLineIndices(lines) {
   return lines.flatMap((line, index) => {
     const text = line.trim();
-    const isJob = text && !text.startsWith("#") && !/^[A-Za-z_]\w*\s*=/.test(text);
+    const isJob = text && (text.startsWith(PAUSED) || !text.startsWith("#")) && !/^[A-Za-z_]\w*\s*=/.test(text);
     return isJob ? [index] : [];
   });
 }
 
 export function parseJobs(crontab) {
   const lines = crontab.split("\n");
-  return jobLineIndices(lines).map((lineIndex, id) => ({ id, line: lines[lineIndex], lineIndex }));
+  return jobLineIndices(lines).map((lineIndex, id) => {
+    const line = lines[lineIndex];
+    const text = line.trim().replace(PAUSED, "");
+    const [, schedule = "", command = text] = text.match(/^(@\w+|(?:\S+\s+){4}\S+)\s+(.*)$/) ?? [];
+    return {
+      id,
+      line,
+      lineIndex,
+      schedule,
+      command,
+      paused: line.trim().startsWith(PAUSED),
+      kind: /freshclam/.test(command) ? "update" : /clamd?scan/.test(command) ? "scan" : "other",
+      name: lines[lineIndex - 1]?.match(APP_COMMENT)?.[1] ?? null,
+    };
+  });
+}
+
+/** Pause, resume or reschedule job `id`. Returns null when it is no longer `expectedLine`. */
+export function changeJob(crontab, id, expectedLine, { paused, schedule }) {
+  const job = parseJobs(crontab)[id];
+  if (!job || job.line !== expectedLine) return null;
+  const lines = crontab.split("\n");
+  lines[job.lineIndex] = `${paused ?? job.paused ? PAUSED : ""}${schedule?.trim() ?? job.schedule} ${job.command}`;
+  return lines.join("\n");
 }
 
 /** Returns an error message, or null when the job is safe to append. */
@@ -64,7 +96,7 @@ export function removeJob(crontab, id, expectedLine) {
   const lineIndex = jobLineIndices(lines)[id];
   if (lineIndex === undefined) return null;
   if (expectedLine !== undefined && lines[lineIndex] !== expectedLine) return null;
-  const ownsComment = /^#\s*ClamAV Control\b/.test(lines[lineIndex - 1] ?? "");
+  const ownsComment = APP_COMMENT.test(lines[lineIndex - 1] ?? "");
   lines.splice(ownsComment ? lineIndex - 1 : lineIndex, ownsComment ? 2 : 1);
   return lines.join("\n");
 }
@@ -112,27 +144,39 @@ function updateCrontab(transform) {
   return update;
 }
 
+const LOG_FILES = {
+  update: path.join(path.resolve(SCAN_ROOT), "freshclam-cron.log"),
+  scan: path.join(path.resolve(SCAN_ROOT), "scheduled-scan.log"),
+};
+
 /**
- * The jobs offered as presets and by "ensure default jobs". Binaries are
- * absolute because cron runs with PATH=/usr/bin:/bin, which does not include
- * Homebrew.
+ * The command cron runs for a task. Binaries are absolute because cron runs
+ * with PATH=/usr/bin:/bin, which does not include Homebrew. Cron turns a bare %
+ * into a newline, so it is escaped.
  */
+export function taskCommand(kind, targets = standardScanDirs()) {
+  const argv =
+    kind === "update"
+      ? [freshclamBin(), "--stdout"]
+      : [clamscanBin(), "-r", "-i", "--stdout", ...databaseArgs(), ...exclusionArgs(), `--move=${QUARANTINE_DIR}`, ...targets];
+  return `${argv.map(bashSingleQuote).join(" ")} >> ${bashSingleQuote(LOG_FILES[kind])} 2>&1`.replaceAll("%", "\\%");
+}
+
+/** The jobs offered by "ensure default jobs". */
 export function presetJobs() {
-  const folder = path.resolve(SCAN_ROOT);
-  const quoted = (name) => bashSingleQuote(path.join(folder, name));
   return [
     {
       title: "Nightly definition update",
       desc: "Every day at 2:15 AM",
       schedule: "15 2 * * *",
-      command: `${bashSingleQuote(freshclamBin())} --stdout >> ${quoted("freshclam-cron.log")} 2>&1`,
+      command: taskCommand("update"),
       comment: "ClamAV Control: nightly definitions",
     },
     {
-      title: "Weekly scan folder check",
+      title: "Weekly scan",
       desc: "Sundays at 3:30 AM",
       schedule: "30 3 * * 0",
-      command: `${bashSingleQuote(clamdscanBin())} --fdpass -v ${bashSingleQuote(folder)} >> ${quoted("scheduled-scan.log")} 2>&1`,
+      command: taskCommand("scan"),
       comment: "ClamAV Control: weekly scan",
     },
   ];
@@ -162,6 +206,36 @@ export function withPresetJobs(crontab, jobs) {
   return { next, added };
 }
 
+/**
+ * Scheduled scans run without this app, so what they quarantined is only in
+ * their log. Pick up the threat names and original folders from there.
+ */
+async function importScheduledFindings(log, quarantinedAt) {
+  const threats = new Map();
+  const moved = [];
+  for (const line of log.split("\n").map(parseScanOutputLine)) {
+    if (line?.kind === "found") threats.set(line.filePath, line.detail.replace(/ FOUND$/, ""));
+    if (line?.kind === "moved") {
+      const file = line.filePath;
+      moved.push({ file, quarantinedAt, quarantinedAs: line.detail, threat: threats.get(file) ?? [...threats.values()].at(-1) ?? null });
+    }
+  }
+  await recordQuarantined(moved, { onlyMissing: true });
+}
+
+/** When each kind of task last wrote to its log, and the end of that log. */
+async function lastRuns() {
+  const runs = {};
+  for (const [kind, file] of Object.entries(LOG_FILES)) {
+    const stat = await fs.stat(file).catch(() => null);
+    if (!stat) continue;
+    const log = tailString(await fs.readFile(file, "utf8"), 60_000);
+    if (kind === "scan") await importScheduledFindings(log, stat.mtimeMs);
+    runs[kind] = { at: stat.mtimeMs, log: tailString(log, 6000), infected: Number(log.match(/Infected files: (\d+)(?![\s\S]*Infected files:)/)?.[1] ?? 0) };
+  }
+  return runs;
+}
+
 router.use("/api/cron", (_req, res, next) => {
   if (process.platform !== "win32") return next();
   res.status(501).json({
@@ -172,6 +246,7 @@ router.use("/api/cron", (_req, res, next) => {
 
 router.post("/api/cron/ensure-defaults", async (_req, res) => {
   await fs.mkdir(SCAN_ROOT, { recursive: true });
+  await fs.mkdir(QUARANTINE_DIR, { recursive: true });
   let added = [];
   await updateCrontab((current) => {
     const result = withPresetJobs(current, presetJobs());
@@ -183,14 +258,40 @@ router.post("/api/cron/ensure-defaults", async (_req, res) => {
 
 router.get("/api/cron", async (_req, res) => {
   const raw = await readCrontab();
-  res.json({ user: CRON_USER, jobs: parseJobs(raw), raw, presets: presetJobs() });
+  res.json({ user: CRON_USER, jobs: parseJobs(raw), raw, lastRuns: await lastRuns() });
 });
 
 router.post("/api/cron", async (req, res) => {
-  const job = req.body ?? {};
+  const { kind, paths, ...rest } = req.body ?? {};
+  let job = rest;
+  if (kind !== undefined) {
+    if (kind !== "update" && kind !== "scan") return res.status(400).json({ error: "Unknown task" });
+    const targets = kind === "scan" && Array.isArray(paths) && paths.length ? paths.map(resolveCustomScanTarget) : undefined;
+    if (targets?.includes(null)) return res.status(400).json({ error: "Choose folders inside your home folder" });
+    const name = kind === "update" ? "Update definitions" : targets ? `Scan ${targets.map((t) => path.basename(t)).join(", ")}` : "Quick scan";
+    job = { ...rest, command: taskCommand(kind, targets), comment: `ClamAV Control: ${name}` };
+  }
   const error = validateJob(job);
   if (error) return res.status(400).json({ error });
+  // cron can't open the log, or clamscan the quarantine, unless the folders exist.
+  await fs.mkdir(SCAN_ROOT, { recursive: true });
+  await fs.mkdir(QUARANTINE_DIR, { recursive: true });
   await updateCrontab((current) => appendJob(current, job));
+  res.json({ ok: true });
+});
+
+router.post("/api/cron/:id/change", async (req, res) => {
+  const { line, paused, schedule } = req.body ?? {};
+  if (typeof line !== "string") return res.status(400).json({ error: "line is required" });
+  if (schedule !== undefined) {
+    const error = validateJob({ schedule, command: "unchanged" });
+    if (error) return res.status(400).json({ error });
+  }
+  const change = { paused: typeof paused === "boolean" ? paused : undefined, schedule };
+  const changed = await updateCrontab((current) => changeJob(current, Number(req.params.id), line, change));
+  if (!changed) {
+    return res.status(409).json({ error: "That job changed or no longer exists. Refresh the list and try again." });
+  }
   res.json({ ok: true });
 });
 

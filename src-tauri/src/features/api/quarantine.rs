@@ -2,7 +2,8 @@
 //!
 //! Mirrors `server/features/quarantine.js`: ensure the quarantine directory
 //! exists, list its entries except OS metadata files, return
-//! name/path/size/mtime, sorted by `quarantinedAt` descending.
+//! name/path/size plus what the helper recorded when the file was quarantined
+//! (threat, original path, time; see `server/features/quarantine-records.js`), sorted by `quarantinedAt` descending.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,6 +19,8 @@ use super::state::AppState;
 /// Files the OS drops into folders. Any other dotfile is a quarantined item.
 const OS_METADATA_FILES: [&str; 2] = [".DS_Store", ".localized"];
 
+const RECORDS_BASENAME: &str = ".clamav-gui-quarantine.json";
+
 #[derive(Serialize)]
 struct QuarantineEntry {
     name: String,
@@ -25,6 +28,9 @@ struct QuarantineEntry {
     size: u64,
     #[serde(rename = "quarantinedAt")]
     quarantined_at: f64,
+    threat: serde_json::Value,
+    #[serde(rename = "originalPath")]
+    original_path: serde_json::Value,
 }
 
 async fn list(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
@@ -37,6 +43,13 @@ async fn list(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value
         Ok(r) => r,
         Err(e) => return Err(ApiError::Internal(format!("read {}: {e}", dir.display()))),
     };
+
+    // Missing or unreadable records only mean less detail, so they are not an error.
+    let records: serde_json::Value = tokio::fs::read_to_string(state.scan_root.join(RECORDS_BASENAME))
+        .await
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
 
     let mut items: Vec<QuarantineEntry> = Vec::new();
     while let Some(entry) = read.next_entry().await.map_err(|e| {
@@ -62,11 +75,14 @@ async fn list(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value
                     .map(|d| d.as_secs_f64() * 1000.0)
                     .unwrap_or(0.0)
             });
+        let record = &records[name.as_str()];
         items.push(QuarantineEntry {
+            threat: record["threat"].clone(),
+            original_path: record["originalPath"].clone(),
+            quarantined_at: record["quarantinedAt"].as_f64().unwrap_or(mtime_ms),
             name,
             path: full.to_string_lossy().into_owned(),
             size: meta.len(),
-            quarantined_at: mtime_ms,
         });
     }
 
@@ -132,6 +148,28 @@ mod tests {
         let body = list_body(state).await;
 
         assert_eq!(body["items"][0]["name"], ".hidden-malware");
+    }
+
+    #[tokio::test]
+    async fn list_includes_what_the_helper_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(tmp.path());
+        std::fs::create_dir_all(&state.quarantine_dir).unwrap();
+        std::fs::create_dir_all(&state.scan_root).unwrap();
+        std::fs::write(state.quarantine_dir.join("evil.bin"), b"x").unwrap();
+        std::fs::write(state.quarantine_dir.join("unknown.bin"), b"x").unwrap();
+        std::fs::write(
+            state.scan_root.join(RECORDS_BASENAME),
+            r#"{"evil.bin":{"threat":"Eicar","originalPath":"/home/me/evil.bin","quarantinedAt":4102444800000}}"#,
+        )
+        .unwrap();
+
+        let body = list_body(state).await;
+
+        assert_eq!(body["items"][0]["threat"], "Eicar");
+        assert_eq!(body["items"][0]["originalPath"], "/home/me/evil.bin");
+        assert_eq!(body["items"][0]["quarantinedAt"], 4_102_444_800_000.0);
+        assert!(body["items"][1]["threat"].is_null());
     }
 
     #[tokio::test]

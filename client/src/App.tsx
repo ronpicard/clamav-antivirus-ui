@@ -1,126 +1,127 @@
-import { useCallback, useEffect, useState } from "react";
-import { AppNavigation, NAV_ITEMS, type TabId } from "./app/navigation";
-import { errorText, requestJson } from "./app/api";
-import { useOncePerLaunch, useStoredFlag } from "./app/preferences";
-import { EMPTY_SCAN_SESSION, type Health, type ScanSessionState } from "./app/types";
-import { protectionProblems } from "./app/health";
-import { Dashboard } from "./app/panels/Dashboard";
-import { ScanPanel } from "./app/panels/ScanPanel";
-import { RealtimePanel } from "./app/panels/RealtimePanel";
-import { QuarantinePanel } from "./app/panels/QuarantinePanel";
-import { AutoInstallPanel } from "./app/panels/AutoInstallPanel";
-import { CronPanel } from "./app/panels/CronPanel";
-import { ConfigPanel } from "./app/panels/ConfigPanel";
-import { DnsPanel } from "./app/panels/DnsPanel";
-import { SettingsPanel } from "./app/panels/SettingsPanel";
-import { InstructionsPanel } from "./app/panels/InstructionsPanel";
+import { useEffect, useRef } from "react";
+import {
+  Activity,
+  Archive,
+  CalendarClock,
+  House,
+  ScanSearch,
+  Settings,
+  type LucideIcon,
+} from "lucide-react";
+import { protectionProblems } from "./lib/health";
+import { Overview } from "./pages/Overview";
+import { ScanPage } from "./pages/Scan";
+import { LivePage } from "./pages/Live";
+import { QuarantinePage } from "./pages/Quarantine";
+import { SchedulePage } from "./pages/Schedule";
+import { SettingsPage } from "./pages/settings/Settings";
+import { AppProvider, PAGES, useApp, type Page } from "./state/app";
+import { FeedbackProvider } from "./state/feedback";
+import { ScanProvider, useScan } from "./state/scan";
+import { ThreatsProvider, useThreats } from "./state/threats";
+import { Button, Notice } from "./ui/ui";
 
-export default function App() {
-  const [tab, setTab] = useState<TabId>("home");
-  const [health, setHealth] = useState<Health | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [err, setErr] = useState<string | null>(null);
-  const [scanSession, setScanSession] = useState<ScanSessionState>(EMPTY_SCAN_SESSION);
-  const [autoStartRealtime, setAutoStartRealtime] = useStoredFlag("clamav-autort-realtime", true);
-  const [autoStartDaemon, setAutoStartDaemon] = useStoredFlag("clamav-autostart-daemon", false);
-  const [autoEnsureCronDefaults, setAutoEnsureCronDefaults] = useStoredFlag("clamav-autostart-cron", false);
+const NAV: Record<Page, { label: string; icon: LucideIcon; view: () => JSX.Element }> = {
+  overview: { label: "Overview", icon: House, view: Overview },
+  scan: { label: "Scan", icon: ScanSearch, view: ScanPage },
+  live: { label: "Real-time", icon: Activity, view: LivePage },
+  quarantine: { label: "Quarantine", icon: Archive, view: QuarantinePage },
+  schedule: { label: "Schedule", icon: CalendarClock, view: SchedulePage },
+  settings: { label: "Settings", icon: Settings, view: SettingsPage },
+};
 
-  const refresh = useCallback(async (silent?: boolean) => {
-    if (!silent) setLoading(true);
-    setErr(null);
-    try {
-      setHealth(await requestJson<Health>("/api/health"));
-    } catch (e) {
-      setErr(errorText(e));
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void refresh();
-  }, [refresh]);
-
-  const ready = !!health && !err;
-  useOncePerLaunch(autoStartRealtime, ready, async () => {
-    if (health?.realtimeMonitor?.running) return;
-    await requestJson("/api/realtime/start", "POST", {});
-    await refresh(true);
-  });
-  useOncePerLaunch(autoStartDaemon, ready, async () => {
-    if (health?.clamav.daemonResponding) return;
-    await requestJson("/api/actions/clamd-service", "POST", { action: "start" });
-    await refresh(true);
-  });
-  useOncePerLaunch(autoEnsureCronDefaults, ready, () => requestJson("/api/cron/ensure-defaults", "POST", {}));
-
-  const activeTab = NAV_ITEMS.find((item) => item.id === tab) ?? NAV_ITEMS[0];
+function Sidebar() {
+  const { page, go, health } = useApp();
+  const { scan, running } = useScan();
+  const { quarantine } = useThreats();
   const problems = protectionProblems(health);
-  const protectionReady = !!health && problems.length === 0;
+  const badge: Partial<Record<Page, string>> = {
+    scan: running ? (scan?.status === "running" ? `${Math.round(scan.progress)}%` : "…") : undefined,
+    quarantine: quarantine?.length ? String(quarantine.length) : undefined,
+  };
+  const state = !health ? "unknown" : problems.length ? (problems[0].serious ? "danger" : "warn") : "ok";
 
   return (
-    <div className="app-shell">
-      <AppNavigation
-        activeTab={tab}
-        protectionReady={protectionReady}
-        statusDetail={err ? "Can't reach the local service" : problems[0]?.short ?? null}
-        loading={loading}
-        onSelect={setTab}
-      />
-      <main className="app-main">
-        {tab !== "home" && (
-          <header className="page-header">
-            <div>
-              <div className="page-eyebrow">{activeTab.group}</div>
-              <h1>{activeTab.label}</h1>
-              <p>{activeTab.title}</p>
-            </div>
-          </header>
-        )}
-
-        {err && (
-          <div className="card card-error" role="alert">
-            <h2 className="card-error-title">Cannot reach the app</h2>
-            <p className="card-error-detail">{err}</p>
-            <button type="button" className="btn btn-primary card-error-retry" onClick={() => void refresh()}>
-              Try again
+    <aside className="sidebar">
+      <div className="brand">
+        <img src="/clamav-control.svg" alt="" width={30} height={30} />
+        <span>ClamAV Control</span>
+      </div>
+      <nav aria-label="Main">
+        {PAGES.map((id) => {
+          const { label, icon: Icon } = NAV[id];
+          return (
+            <button
+              key={id}
+              type="button"
+              title={label}
+              aria-current={page === id ? "page" : undefined}
+              className={id === "settings" ? "nav-last" : undefined}
+              onClick={() => go(id)}
+            >
+              <Icon size={18} strokeWidth={1.9} aria-hidden />
+              <span className="nav-label">{label}</span>
+              {badge[id] && <span className="nav-badge">{badge[id]}</span>}
+              {id === "overview" && <span className={`nav-dot state-${state}`} aria-hidden />}
             </button>
-          </div>
-        )}
+          );
+        })}
+      </nav>
+    </aside>
+  );
+}
 
-        <div
-          className={`panel-wrap panel-wrap-flex ${tab === "scan" ? "scan-panel-hidden" : ""}`}
-          key={tab === "scan" ? "scan-persistent" : tab}
-        >
-          {tab === "home" && (
-            <Dashboard health={health} loading={loading} onRefresh={refresh} onNavigate={setTab} />
+function Shell() {
+  const { page, section, go, offline, refresh } = useApp();
+  const main = useRef<HTMLElement>(null);
+  const View = NAV[page].view;
+
+  useEffect(() => {
+    main.current?.scrollTo(0, 0);
+  }, [page, section]);
+
+  useEffect(() => {
+    // Cmd/Ctrl + 1…6 switches pages, like tabs elsewhere.
+    const onKey = (event: KeyboardEvent) => {
+      const target = PAGES[Number(event.key) - 1];
+      if (!target || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+      event.preventDefault();
+      go(target);
+    };
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, [go]);
+
+  return (
+    <div className="shell">
+      <Sidebar />
+      <main ref={main}>
+        <div className="page">
+          {offline && (
+            <Notice tone="danger">
+              <span>{offline}</span>
+              <Button small onClick={() => void refresh()}>
+                Try again
+              </Button>
+            </Notice>
           )}
-          {tab === "realtime" && <RealtimePanel health={health} onRefresh={refresh} />}
-          {tab === "auto-install" && <AutoInstallPanel health={health} onRefreshAll={refresh} />}
-          {tab === "quarantine" && <QuarantinePanel />}
-          {tab === "cron" && <CronPanel />}
-          {tab === "config" && <ConfigPanel />}
-          {tab === "dns" && <DnsPanel health={health} onRefresh={refresh} />}
-          {tab === "settings" && (
-            <SettingsPanel
-              health={health}
-              loading={loading}
-              connectionErr={err}
-              autoStartRealtime={autoStartRealtime}
-              onAutoStartRealtimeChange={setAutoStartRealtime}
-              autoStartDaemon={autoStartDaemon}
-              onAutoStartDaemonChange={setAutoStartDaemon}
-              autoEnsureCronDefaults={autoEnsureCronDefaults}
-              onAutoEnsureCronDefaultsChange={setAutoEnsureCronDefaults}
-              onRefresh={refresh}
-            />
-          )}
-          {tab === "instructions" && <InstructionsPanel />}
-        </div>
-        <div className={`panel-wrap panel-wrap-flex ${tab === "scan" ? "" : "scan-panel-hidden"}`}>
-          <ScanPanel health={health} session={scanSession} setSession={setScanSession} />
+          <View />
         </div>
       </main>
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <FeedbackProvider>
+      <AppProvider>
+        <ScanProvider>
+          <ThreatsProvider>
+            <Shell />
+          </ThreatsProvider>
+        </ScanProvider>
+      </AppProvider>
+    </FeedbackProvider>
   );
 }

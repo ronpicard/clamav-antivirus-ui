@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendJob, parseJobs, removeJob, validateJob, withPresetJobs } from "./cron.js";
+import { appendJob, parseJobs, removeJob, taskCommand, validateJob, withPresetJobs } from "./cron.js";
 
 const CRONTAB = "MAILTO=me\n# mine\n0 1 * * * backup\n\n# ClamAV Control: weekly scan\n30 3 * * 0 scan\n";
 
@@ -50,4 +50,10 @@ test("a preset with a bare binary name is replaced, not duplicated", () => {
   const { next } = withPresetJobs(old, [PRESET]);
   assert.equal(parseJobs(next).length, 2);
   assert.match(next, /homebrew/);
+});
+
+test("a percent sign in a folder name does not cut the cron command short", () => {
+  const command = taskCommand("scan", ["/home/me/100% done"]);
+  assert.match(command, /'\/home\/me\/100\\% done'/);
+  assert.doesNotMatch(command, /(?<!\\)%/);
 });

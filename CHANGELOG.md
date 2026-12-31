@@ -8,6 +8,36 @@ project follows semantic versioning.
 
 ## [Unreleased]
 
+### New interface
+- Rewritten from scratch, with six pages (Overview, Scan, Real-time,
+  Quarantine, Schedule, Settings) instead of ten tabs, light and dark themes,
+  a layout that works in small windows, and Cmd/Ctrl+1 to 6 to switch pages.
+- **Overview** says in one sentence whether the computer is protected, what is
+  wrong if it isn't, and offers the button that fixes it. It also shows 30 days
+  of scans, and warns when definitions are more than 7 days old.
+- **Scan** can check several files and folders at once, picked in a folder
+  browser instead of typed. A scan keeps showing after the window reloads,
+  threats are listed by name, and past scans can be opened or cleared.
+- **Real-time** lets you choose the watched folders.
+- **Quarantine** shows what each file was, where it came from and its SHA-256
+  checksum. Files go back to their original folder instead of always to the
+  Desktop. "Restore and trust" stops a false alarm from coming back, and
+  several files can be handled at once.
+- **Schedule** needs no cron syntax: pick what, how often and when. Schedules
+  can be paused, moved, and show their next run.
+- **Settings** has a guided ClamAV setup and the list of trusted files.
+
+### Behavior changes to know about
+- Scheduled scans now run `clamscan` and quarantine what they find. They used
+  `clamdscan`, which needs the daemon, and only wrote to a log. Schedules that
+  already exist are not changed.
+- Only one scan runs at a time.
+
+### Fixed in the rewrite
+- With the quarantine behind a symbolic link, real-time protection kept
+  quarantining its own quarantine.
+- The ClamAV version is shown before a config file exists.
+
 ### Added
 - The Status page says when no virus definitions are installed, offers to
   download them, and shows when they were last updated. Previously a fresh
