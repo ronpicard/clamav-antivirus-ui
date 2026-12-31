@@ -1,5 +1,7 @@
-import { execQuick } from "../shared/exec.js";
+import { isIPv4 } from "node:net";
+import { execQuick, execService } from "../shared/exec.js";
 import {
+  ELEVATED_TIMEOUT_MS,
   bashSingleQuote,
   resolvePkexec,
   runDarwinAdminBash,
@@ -46,17 +48,16 @@ function dnsGuessPreset(servers, automatic) {
   return DNS_PRESET_MATCH.get(key) || "custom";
 }
 
-const DNS_IPV4 = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 
-function dnsNormalizeServersForApply(preset, primary, secondary) {
-  if (preset === "automatic") return [];
+export function dnsNormalizeServersForApply(preset, primary, secondary) {
+  if (preset === "automatic") return { servers: [] };
   if (preset === "custom") {
     const p = String(primary || "").trim();
     const s = String(secondary || "").trim();
-    if (!DNS_IPV4.test(p)) return { error: "Primary DNS must be a valid IPv4 address." };
+    if (!isIPv4(p)) return { error: "Primary DNS must be a valid IPv4 address." };
     const out = [p];
     if (s) {
-      if (!DNS_IPV4.test(s)) return { error: "Secondary DNS must be a valid IPv4 address." };
+      if (!isIPv4(s)) return { error: "Secondary DNS must be a valid IPv4 address." };
       out.push(s);
     }
     return { servers: out };
@@ -109,42 +110,29 @@ async function darwinGetDnsForService(service) {
   const servers = out
     .split(/\n/)
     .map((l) => l.trim())
-    .filter((l) => DNS_IPV4.test(l));
+    .filter((l) => isIPv4(l));
   return { ok: true, servers, automatic: servers.length === 0, raw: out };
 }
 
 async function darwinApplyDns(service, servers) {
-  const bin = "/usr/sbin/networksetup";
-  if (!servers.length) {
-    let r = await execQuick(bin, ["-setdnsservers", service, "Empty"]);
-    if (r.ok) {
-      return { ok: true, elevated: false, stdout: r.stdout, stderr: r.stderr };
-    }
-    const adm = await runDarwinAdminBash(
-      `/usr/sbin/networksetup -setdnsservers ${bashSingleQuote(service)} Empty`,
-      { timeout: 45_000 },
-    );
-    return {
-      ok: adm.ok,
-      elevated: true,
-      stdout: adm.stdout,
-      stderr: adm.stderr,
-    };
-  }
-  let r = await execQuick(bin, ["-setdnsservers", service, ...servers]);
-  if (r.ok) {
-    return { ok: true, elevated: false, stdout: r.stdout, stderr: r.stderr };
-  }
-  const argStr = servers.map((ip) => bashSingleQuote(ip)).join(" ");
-  const adm = await runDarwinAdminBash(
-    `/usr/sbin/networksetup -setdnsservers ${bashSingleQuote(service)} ${argStr}`,
-    { timeout: 45_000 },
+  const values = servers.length ? servers : ["Empty"];
+  const args = ["-setdnsservers", service, ...values];
+  const asUser = await execQuick("/usr/sbin/networksetup", args);
+  if (asUser.ok) return { ...asUser, elevated: false };
+  const asAdmin = await runDarwinAdminBash(
+    `/usr/sbin/networksetup ${args.map(bashSingleQuote).join(" ")}`,
+    { timeout: ELEVATED_TIMEOUT_MS },
   );
+  return { ...asAdmin, elevated: true };
+}
+
+/** First field and remainder of an `nmcli -t` line, which escapes ":" as "\\:". */
+export function parseNmcliDeviceLine(line) {
+  const separator = line.indexOf(":");
+  if (separator === -1) return null;
   return {
-    ok: adm.ok,
-    elevated: true,
-    stdout: adm.stdout,
-    stderr: adm.stderr,
+    device: line.slice(0, separator).trim(),
+    name: line.slice(separator + 1).trim().replace(/\\(.)/g, "$1"),
   };
 }
 
@@ -155,21 +143,18 @@ async function linuxNmcliActiveConnection() {
   ]);
   const dev = (devR.stdout || "").trim();
   if (dev) {
-    const list = await execQuick("nmcli", ["-t", "-f", "NAME,DEVICE", "con", "show", "--active"]);
+    const list = await execQuick("nmcli", ["-t", "-f", "DEVICE,NAME", "con", "show", "--active"]);
     if (list.ok) {
       for (const line of (list.stdout || "").split("\n")) {
-        const idx = line.indexOf(":");
-        if (idx === -1) continue;
-        const name = line.slice(0, idx).trim();
-        const d = line.slice(idx + 1).trim();
-        if (d === dev && name) return name;
+        const parsed = parseNmcliDeviceLine(line);
+        if (parsed?.device === dev && parsed.name) return parsed.name;
       }
     }
   }
   const r = await execQuick("nmcli", ["-t", "-f", "NAME", "con", "show", "--active"]);
   if (!r.ok) return null;
   const line = (r.stdout || "").trim().split("\n").find((l) => l.trim());
-  return line ? line.trim() : null;
+  return line ? line.trim().replace(/\\(.)/g, "$1") : null;
 }
 
 async function linuxNmcliGetDns(conName) {
@@ -181,45 +166,27 @@ async function linuxNmcliGetDns(conName) {
     ? raw
         .split(/[\s,|]+/)
         .map((s) => s.trim())
-        .filter((s) => DNS_IPV4.test(s))
+        .filter((s) => isIPv4(s))
     : [];
   const automatic = !ign && servers.length === 0;
   return { servers, ignoreAuto: ign, automatic, rawOut: raw };
 }
 
+/** Run nmcli as the user, retrying through pkexec when that fails. */
+async function nmcliElevating(args) {
+  const asUser = await execQuick("nmcli", args);
+  if (asUser.ok || !ELEVATE_SERVICES) return asUser;
+  const pkexec = await resolvePkexec();
+  return pkexec ? execService(pkexec, ["nmcli", ...args], { timeout: ELEVATED_TIMEOUT_MS }) : asUser;
+}
+
 async function linuxNmcliSetDns(conName, servers) {
-  const run = async (cmd, args) => execQuick(cmd, args);
-  if (!servers.length) {
-    let r = await run("nmcli", ["con", "mod", conName, "ipv4.ignore-auto-dns", "no"]);
-    if (!r.ok) return r;
-    r = await run("nmcli", ["con", "mod", conName, "ipv4.dns", ""]);
-    if (!r.ok) return r;
-    return run("nmcli", ["con", "up", conName]);
-  }
-  let r = await run("nmcli", ["con", "mod", conName, "ipv4.ignore-auto-dns", "yes"]);
-  if (!r.ok && ELEVATE_SERVICES) {
-    const pk = await resolvePkexec();
-    if (pk) {
-      r = await run(pk, ["nmcli", "con", "mod", conName, "ipv4.ignore-auto-dns", "yes"]);
-    }
-  }
-  if (!r.ok) return r;
-  r = await run("nmcli", ["con", "mod", conName, "ipv4.dns", servers.join(" ")]);
-  if (!r.ok && ELEVATE_SERVICES) {
-    const pk = await resolvePkexec();
-    if (pk) {
-      r = await run(pk, ["nmcli", "con", "mod", conName, "ipv4.dns", servers.join(" ")]);
-    }
-  }
-  if (!r.ok) return r;
-  r = await run("nmcli", ["con", "up", conName]);
-  if (!r.ok && ELEVATE_SERVICES) {
-    const pk = await resolvePkexec();
-    if (pk) {
-      r = await run(pk, ["nmcli", "con", "up", conName]);
-    }
-  }
-  return r;
+  const modified = await nmcliElevating([
+    "con", "mod", conName,
+    "ipv4.ignore-auto-dns", servers.length ? "yes" : "no",
+    "ipv4.dns", servers.join(" "),
+  ]);
+  return modified.ok ? nmcliElevating(["con", "up", conName]) : modified;
 }
 
 async function winListConnectedInterfaces() {
@@ -264,7 +231,7 @@ async function winGetDnsForInterface(iface) {
         ...m[1]
           .split(/[,\s]+/)
           .map((s) => s.trim())
-          .filter((s) => DNS_IPV4.test(s)),
+          .filter((s) => isIPv4(s)),
       );
     }
   }
@@ -275,7 +242,7 @@ async function winGetDnsForInterface(iface) {
 async function winApplyDns(iface, servers) {
   if (!servers.length) {
     const line = `netsh interface ip set dns name="${iface.replace(/"/g, '\\"')}" dhcp`;
-    return runWindowsElevatedCmdC(line, { timeout: 45_000 });
+    return runWindowsElevatedCmdC(line, { timeout: ELEVATED_TIMEOUT_MS });
   }
   const safe = iface.replace(/"/g, '\\"');
   const a = servers[0];
@@ -284,7 +251,7 @@ async function winApplyDns(iface, servers) {
   if (b) {
     cmd += ` & netsh interface ip add dns name="${safe}" ${b} index=2 validate=no`;
   }
-  return runWindowsElevatedCmdC(cmd, { timeout: 45_000 });
+  return runWindowsElevatedCmdC(cmd, { timeout: ELEVATED_TIMEOUT_MS });
 }
 
 export async function getDnsStatus() {
@@ -448,7 +415,7 @@ async function applyDnsPreset(preset, primary, secondary) {
   if (norm.error) {
     return { ok: false, error: norm.error, terminalLogs: [] };
   }
-  const servers = norm.servers || [];
+  const { servers } = norm;
   const pl = process.platform;
   const terminalLogs = [];
 

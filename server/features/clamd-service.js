@@ -1,7 +1,7 @@
 import fsSync from "node:fs";
 import { readFileSafe } from "../shared/files.js";
 import {
-  CLAMDSCAN_BIN,
+  clamdscanBin,
   CLAMDSCAN_PASS_FLAG,
   CLAMD_CONF,
   ELEVATE_SERVICES,
@@ -88,9 +88,9 @@ export async function tryClamdPing() {
 
   let last = "";
   for (const { args, label } of attempts) {
-    const r = await runCmd(CLAMDSCAN_BIN, args, { timeout: 20_000 });
+    const r = await runCmd(clamdscanBin(), args, { timeout: 20_000 });
     const out = (r.stdout || "") + (r.stderr || "");
-    if (r.code === 0 || /PONG|OK|Empty file/i.test(out)) {
+    if (r.code === 0 || /\bPONG\b/.test(out)) {
       return { ok: true, method: label, detail: out.trim().slice(0, 300) };
     }
     last = out.trim().slice(0, 500) || `exit ${r.code}`;
@@ -350,69 +350,4 @@ router.post("/api/actions/clamd-service", async (req, res) => {
   }
   const r = await runClamdServiceAction(action);
   res.json(r);
-});
-
-router.post("/api/actions/restart-clamd", async (_req, res) => {
-  if (process.platform === "darwin") {
-    const brewPath = await resolveBrewPath();
-    if (brewPath) {
-      const attempts = [
-        ["services", "restart", "clamav"],
-        ["services", "stop", "clamav"],
-        ["services", "start", "clamav"],
-      ];
-      const log = [];
-      const terminalLogs = [];
-      let ok = false;
-      for (const args of attempts) {
-        const r = await runBrewDarwinFirstThenElevate(brewPath, args, { timeout: 120_000 });
-        if (Array.isArray(r.terminalLogs)) terminalLogs.push(...r.terminalLogs);
-        log.push({
-          args: args.join(" "),
-          code: r.code,
-          brewUsedAdminRetry: !!r.brewUsedAdminRetry,
-          stderr: r.stderr?.slice?.(0, 2000),
-        });
-        if (r.code === 0 && (args[1] === "restart" || args[1] === "start")) {
-          ok = true;
-          break;
-        }
-      }
-      if (ok) {
-        return res.json({ ok: true, method: "brew-services", log, terminalLogs });
-      }
-      return res.json({
-        ok: false,
-        method: "brew-services",
-        log,
-        terminalLogs,
-        message:
-          "brew services could not restart ClamAV. Try Auto-install → Configure daemon, then Start daemon. brew runs as your user first; a permission error triggers one administrator retry.",
-      });
-    }
-    return res.json({
-      ok: false,
-      method: "none",
-      message: "Homebrew not found. Install Homebrew or restart clamd from the Dashboard service controls.",
-      terminalLogs: [],
-    });
-  }
-
-  const r = await execService("service", ["clamav-daemon", "restart"]);
-  const entry = logFromExecService(
-    "service clamav-daemon restart",
-    "service",
-    ["clamav-daemon", "restart"],
-    r,
-  );
-  if (r.ok) {
-    return res.json({ ok: true, method: "service", terminalLogs: [entry] });
-  }
-  return res.json({
-    ok: false,
-    method: "none",
-    message:
-      "No service manager restarted clamd. On Linux use systemctl or service clamav-daemon restart. On macOS use Homebrew and the Auto-install tab.",
-    terminalLogs: [entry],
-  });
 });

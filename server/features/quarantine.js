@@ -1,95 +1,94 @@
 import fs from "node:fs/promises";
-import path from "node:path";
+import { constants } from "node:fs";
 import os from "node:os";
-import { QUARANTINE_DIR } from "../shared/environment.js";
+import path from "node:path";
 import { createAsyncRouter } from "../shared/async-router.js";
+import { QUARANTINE_DIR } from "../shared/environment.js";
+import { isInside } from "../shared/paths.js";
+import { trustRestoredFile } from "./realtime.js";
 
 export const router = createAsyncRouter();
 
-router.get("/api/quarantine", async (_req, res) => {
-  try {
-    await fs.mkdir(QUARANTINE_DIR, { recursive: true });
-    const entries = await fs.readdir(QUARANTINE_DIR);
-    const items = [];
-    for (const name of entries) {
-      if (name.startsWith(".")) continue;
-      const full = path.join(QUARANTINE_DIR, name);
-      try {
-        const st = await fs.stat(full);
-        items.push({
-          name,
-          path: full,
-          size: st.size,
-          quarantinedAt: st.mtimeMs,
-        });
-      } catch { /* skip */ }
+/** Files the OS drops into folders. Other dotfiles are real quarantined items. */
+const OS_METADATA_FILES = new Set([".DS_Store", ".localized"]);
+
+function isPlainFileName(name) {
+  return typeof name === "string" && name !== "" && name !== "." && name !== ".." && path.basename(name) === name;
+}
+
+async function quarantinedNames() {
+  const entries = await fs.readdir(QUARANTINE_DIR);
+  return entries.filter((name) => !OS_METADATA_FILES.has(name));
+}
+
+/**
+ * Move `source` to `destination`, appending " (1)", " (2)"… instead of
+ * overwriting. COPYFILE_EXCL makes the check atomic and also works across
+ * filesystems, where rename() fails with EXDEV.
+ */
+export async function moveWithoutOverwrite(source, destination) {
+  const { dir, name, ext } = path.parse(destination);
+  for (let attempt = 0; ; attempt++) {
+    const target = attempt === 0 ? destination : path.join(dir, `${name} (${attempt})${ext}`);
+    try {
+      await fs.copyFile(source, target, constants.COPYFILE_EXCL);
+    } catch (error) {
+      if (error.code === "EEXIST") continue;
+      throw error;
     }
-    items.sort((a, b) => b.quarantinedAt - a.quarantinedAt);
-    res.json({ dir: QUARANTINE_DIR, items });
-  } catch (e) {
-    res.status(500).json({ error: String(e.message || e) });
+    await fs.unlink(source);
+    return target;
   }
+}
+
+router.get("/api/quarantine", async (_req, res) => {
+  await fs.mkdir(QUARANTINE_DIR, { recursive: true });
+  const items = [];
+  for (const name of await quarantinedNames()) {
+    const full = path.join(QUARANTINE_DIR, name);
+    const stats = await fs.lstat(full).catch(() => null);
+    if (stats) items.push({ name, path: full, size: stats.size, quarantinedAt: stats.mtimeMs });
+  }
+  items.sort((a, b) => b.quarantinedAt - a.quarantinedAt);
+  res.json({ dir: QUARANTINE_DIR, items });
 });
 
 router.post("/api/quarantine/delete", async (req, res) => {
   const name = req.body?.name;
-  if (!name || typeof name !== "string") {
-    return res.status(400).json({ ok: false, error: "name is required" });
-  }
-  if (name.includes("/") || name.includes("\\") || name === ".." || name === ".") {
-    return res.status(400).json({ ok: false, error: "Invalid filename" });
-  }
-  const full = path.join(QUARANTINE_DIR, name);
-  if (!full.startsWith(path.resolve(QUARANTINE_DIR) + path.sep) && full !== path.resolve(QUARANTINE_DIR)) {
-    return res.status(400).json({ ok: false, error: "Path escapes quarantine" });
-  }
-  try {
-    await fs.unlink(full);
-    res.json({ ok: true });
-  } catch (e) {
-    res.status(500).json({ ok: false, error: String(e.message || e) });
-  }
+  if (!isPlainFileName(name)) return res.status(400).json({ ok: false, error: "Invalid filename" });
+  await fs.unlink(path.join(QUARANTINE_DIR, name));
+  res.json({ ok: true });
 });
 
 router.post("/api/quarantine/restore", async (req, res) => {
-  const name = req.body?.name;
-  const destination = req.body?.destination;
-  if (!name || typeof name !== "string") {
-    return res.status(400).json({ ok: false, error: "name is required" });
-  }
-  if (name.includes("/") || name.includes("\\") || name === ".." || name === ".") {
-    return res.status(400).json({ ok: false, error: "Invalid filename" });
-  }
-  const src = path.join(QUARANTINE_DIR, name);
+  const { name, destination } = req.body ?? {};
+  if (!isPlainFileName(name)) return res.status(400).json({ ok: false, error: "Invalid filename" });
   const home = os.homedir();
-  const dest = destination
-    ? path.resolve(String(destination))
-    : path.join(home, "Desktop", name);
-  if (!dest.startsWith(home + path.sep) && dest !== home) {
+  const target = destination ? path.resolve(String(destination)) : path.join(home, "Desktop", name);
+  if (target === home || !isInside(home, target)) {
     return res.status(400).json({ ok: false, error: "Destination must be under your home directory" });
   }
-  try {
-    await fs.mkdir(path.dirname(dest), { recursive: true });
-    await fs.rename(src, dest);
-    res.json({ ok: true, restoredTo: dest });
-  } catch (e) {
-    res.status(500).json({ ok: false, error: String(e.message || e) });
-  }
+  const source = path.join(QUARANTINE_DIR, name);
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  // Before the move: the watcher can report the new file immediately.
+  await trustRestoredFile(source);
+  res.json({ ok: true, restoredTo: await moveWithoutOverwrite(source, target) });
 });
 
 router.post("/api/quarantine/delete-all", async (_req, res) => {
-  try {
-    const entries = await fs.readdir(QUARANTINE_DIR);
-    let deleted = 0;
-    for (const name of entries) {
-      if (name.startsWith(".")) continue;
-      try {
-        await fs.unlink(path.join(QUARANTINE_DIR, name));
-        deleted++;
-      } catch { /* skip */ }
+  let deleted = 0;
+  const failed = [];
+  for (const name of await quarantinedNames()) {
+    try {
+      await fs.unlink(path.join(QUARANTINE_DIR, name));
+      deleted++;
+    } catch {
+      failed.push(name);
     }
-    res.json({ ok: true, deleted });
-  } catch (e) {
-    res.status(500).json({ ok: false, error: String(e.message || e) });
   }
+  res.json({
+    ok: failed.length === 0,
+    deleted,
+    error: failed.length ? `Deleted ${deleted}; could not delete: ${failed.join(", ")}` : undefined,
+  });
 });

@@ -14,6 +14,7 @@ import { router as quarantineRouter } from "./features/quarantine.js";
 import { router as realtimeRouter } from "./features/realtime.js";
 import { router as scanRouter } from "./features/scan.js";
 import { BIND_HOST, PORT, QUARANTINE_DIR, SCAN_ROOT, clientDist } from "./shared/environment.js";
+import { exitWithParent } from "./shared/child-processes.js";
 import { requireLocalOrigin } from "./shared/local-origin-guard.js";
 
 const NO_STORE = "no-cache, no-store, must-revalidate";
@@ -61,6 +62,7 @@ app.use((err, _req, res, next) => {
 });
 
 async function main() {
+  exitWithParent();
   await fs.mkdir(SCAN_ROOT, { recursive: true });
   await fs.mkdir(QUARANTINE_DIR, { recursive: true });
   app.listen(PORT, BIND_HOST, () => {

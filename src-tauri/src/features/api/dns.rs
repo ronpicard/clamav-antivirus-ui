@@ -1,6 +1,6 @@
 //! Native port of `GET /api/dns/presets` (purely static data).
 //!
-//! Mirrors `server/index.js` § `DNS_PRESETS` and the `/api/dns/presets`
+//! Mirrors `DNS_PRESETS` in `server/features/dns.js` and the `/api/dns/presets`
 //! handler verbatim — same `id`, `label`, `servers` fields, same order.
 
 use axum::routing::get;

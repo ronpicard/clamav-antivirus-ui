@@ -1,6 +1,12 @@
-import { execQuick, runCmd } from "../shared/exec.js";
-import { resolvePkexec, runDarwinAdminBash, runWindowsElevatedCmdC } from "../shared/elevate.js";
 import { createAsyncRouter } from "../shared/async-router.js";
+import {
+  ELEVATED_TIMEOUT_MS,
+  resolvePkexec,
+  runDarwinAdminBash,
+  runWindowsElevatedCmdC,
+} from "../shared/elevate.js";
+import { combineExecOutput, execQuick, execService } from "../shared/exec.js";
+import { readFileSafeSync } from "../shared/files.js";
 
 export const router = createAsyncRouter();
 
@@ -10,11 +16,10 @@ export async function getFirewallStatus() {
     const fw = await execQuick("/usr/libexec/ApplicationFirewall/socketfilterfw", [
       "--getglobalstate",
     ]);
-    if (fw.ok && /Firewall is enabled/i.test(fw.stdout)) {
-      return { active: true, source: "macOS Application Firewall", detail: fw.stdout.trim() };
-    }
-    if (fw.ok && /Firewall is disabled/i.test(fw.stdout)) {
-      return { active: false, source: "macOS Application Firewall", detail: fw.stdout.trim() };
+    // State 1 is on, 2 is on and blocking all incoming connections.
+    const state = fw.ok ? fw.stdout.match(/State = (\d)/) : null;
+    if (state) {
+      return { active: state[1] !== "0", source: "macOS Application Firewall", detail: fw.stdout.trim() };
     }
     const def = await execQuick("defaults", ["read", "/Library/Preferences/com.apple.alf", "globalstate"]);
     if (def.ok) {
@@ -35,6 +40,11 @@ export async function getFirewallStatus() {
       const on = /Status:\s*active/i.test(ufw.stdout);
       return { active: on, source: "ufw", detail: ufw.stdout.split("\n")[0] || ufw.stdout.trim() };
     }
+    // `ufw status` needs root, but its enabled flag is world-readable.
+    const ufwEnabled = readFileSafeSync("/etc/ufw/ufw.conf")?.match(/^ENABLED=(\w+)/m);
+    if (ufwEnabled) {
+      return { active: ufwEnabled[1] === "yes", source: "ufw", detail: ufwEnabled[0] };
+    }
     const fw = await execQuick("firewall-cmd", ["--state"]);
     if (fw.ok) {
       const on = fw.stdout.trim() === "running";
@@ -53,39 +63,44 @@ export async function getFirewallStatus() {
   return { active: null, source: "unknown", detail: "Unsupported platform" };
 }
 
+/** Runs the platform's firewall command; the caller verifies the outcome. */
+async function setFirewall(enable) {
+  const timeout = ELEVATED_TIMEOUT_MS;
+  if (process.platform === "darwin") {
+    return runDarwinAdminBash(
+      `/usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate ${enable ? "on" : "off"}`,
+      { timeout },
+    );
+  }
+  if (process.platform === "linux") {
+    const pkexec = await resolvePkexec();
+    if (!pkexec) return { ok: false, stdout: "", stderr: "pkexec not found" };
+    const { source } = await getFirewallStatus();
+    // firewalld has no on/off flag: --reload variants leave it running.
+    const command =
+      source === "ufw"
+        ? ["ufw", enable ? "enable" : "disable"]
+        : ["systemctl", enable ? "start" : "stop", "firewalld"];
+    return execService(pkexec, command, { timeout });
+  }
+  if (process.platform === "win32") {
+    return runWindowsElevatedCmdC(`netsh advfirewall set allprofiles state ${enable ? "on" : "off"}`, {
+      timeout,
+    });
+  }
+  return { ok: false, stdout: "", stderr: "Unsupported platform" };
+}
+
 router.post("/api/actions/firewall", async (req, res) => {
   const action = req.body?.action;
-  if (!["on", "off"].includes(action)) {
+  if (action !== "on" && action !== "off") {
     return res.status(400).json({ ok: false, error: "action must be on or off" });
   }
-  const pl = process.platform;
-  try {
-    if (pl === "darwin") {
-      const flag = action === "on" ? "--setglobalstate" : "--setglobalstate";
-      const val = action === "on" ? "on" : "off";
-      const r = await runDarwinAdminBash(
-        `/usr/libexec/ApplicationFirewall/socketfilterfw ${flag} ${val}`,
-        { timeout: 15_000 },
-      );
-      const combined = `${r.stdout}\n${r.stderr}`.trim();
-      const ok = r.ok || /enabled|disabled/i.test(combined);
-      return res.json({ ok, detail: combined });
-    }
-    if (pl === "linux") {
-      const pk = await resolvePkexec();
-      if (!pk) return res.json({ ok: false, detail: "pkexec not found" });
-      const ufwR = await runCmd(pk, ["ufw", action === "on" ? "enable" : "disable"], { timeout: 15_000 });
-      if (ufwR.code === 0) return res.json({ ok: true, detail: (ufwR.stdout + ufwR.stderr).trim() });
-      const fwR = await runCmd(pk, ["firewall-cmd", action === "on" ? "--reload" : "--complete-reload"], { timeout: 15_000 });
-      return res.json({ ok: fwR.code === 0, detail: (fwR.stdout + fwR.stderr).trim() });
-    }
-    if (pl === "win32") {
-      const val = action === "on" ? "on" : "off";
-      const r = await runWindowsElevatedCmdC(`netsh advfirewall set allprofiles state ${val}`, { timeout: 15_000 });
-      return res.json({ ok: r.ok, detail: (r.stdout + r.stderr).trim() });
-    }
-    res.json({ ok: false, detail: "Unsupported platform" });
-  } catch (e) {
-    res.status(500).json({ ok: false, detail: String(e.message || e) });
-  }
+  const enable = action === "on";
+  const result = await setFirewall(enable);
+  const { active } = await getFirewallStatus();
+  res.json({
+    ok: result.ok && (active === null || active === enable),
+    detail: combineExecOutput(result) || (result.ok ? `The firewall is still ${active ? "on" : "off"}.` : ""),
+  });
 });

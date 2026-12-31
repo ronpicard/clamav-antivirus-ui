@@ -10,13 +10,13 @@ import {
 } from "./homebrew.js";
 import { writeFileSafe } from "../shared/files.js";
 import {
-  CLAMDSCAN_BIN,
+  clamdscanBin,
   CLAMD_CONF,
   ELEVATE_SERVICES,
-  FRESHCLAM_BIN,
+  freshclamBin,
   FRESHCLAM_CONF,
 } from "../shared/environment.js";
-import { combineExecOutput, execService, runCmd } from "../shared/exec.js";
+import { combineExecOutput, execService, runCmd, wasStarted } from "../shared/exec.js";
 import {
   BREW_RETRY_AFTER_PERMISSION_MS,
   bashSingleQuote,
@@ -144,16 +144,10 @@ async function gatherInstallStatus() {
     confExists = false;
   }
 
-  const clamdscan = await runCmd(CLAMDSCAN_BIN, ["--version"]).catch((e) => ({
-    code: 1,
-    stdout: "",
-    stderr: String(e),
-  }));
-  const freshclam = await runCmd(FRESHCLAM_BIN, ["--version"]).catch((e) => ({
-    code: 1,
-    stdout: "",
-    stderr: String(e),
-  }));
+  const [clamdscan, freshclam] = await Promise.all([
+    runCmd(clamdscanBin(), ["--version"]),
+    runCmd(freshclamBin(), ["--version"]),
+  ]);
 
   const canAutomate = pl === "darwin" && !!brewPath;
   const manualSteps = [];
@@ -202,8 +196,8 @@ async function gatherInstallStatus() {
       listenerConfigured,
     },
     binaries: {
-      clamdscanOk: clamdscan.code === 0 || String(clamdscan.stdout + clamdscan.stderr).includes("ClamAV"),
-      freshclamOk: !(freshclam.stderr || "").includes("ENOENT") || freshclam.code === 0 || String(freshclam.stdout + freshclam.stderr).includes("ClamAV"),
+      clamdscanOk: wasStarted(clamdscan),
+      freshclamOk: wasStarted(freshclam),
     },
     manualSteps,
     uninstall: buildUninstallHints(pl, brewPath, clamavFromBrew),

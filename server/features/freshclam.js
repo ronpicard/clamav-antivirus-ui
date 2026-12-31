@@ -1,7 +1,8 @@
-import { spawn } from "node:child_process";
-import { ELEVATE_SERVICES, FRESHCLAM_BIN, SAFE_CWD } from "../shared/environment.js";
+import { spawnTracked } from "../shared/child-processes.js";
+import { ELEVATE_SERVICES, freshclamBin } from "../shared/environment.js";
 import {
   BREW_RETRY_AFTER_PERMISSION_MS,
+  bashSingleQuote,
   isLikelyPermissionFailure,
   resolvePkexec,
   runDarwinAdminBash,
@@ -28,7 +29,7 @@ async function runElevatedFreshclamOnly() {
     const scriptBody = `
 set +e
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
-'${FRESHCLAM_BIN.replace(/'/g, "'\\''")}'
+${bashSingleQuote(freshclamBin())}
 code=$?
 exit $code
 `;
@@ -50,7 +51,7 @@ exit $code
         via: null,
       };
     }
-    const r = await runCmd(pk, [FRESHCLAM_BIN], { timeout: FRESHCLAM_TIMEOUT_MS });
+    const r = await runCmd(pk, [freshclamBin()], { timeout: FRESHCLAM_TIMEOUT_MS });
     return {
       ok: r.code === 0,
       stdout: r.stdout,
@@ -59,7 +60,7 @@ exit $code
     };
   }
   if (pl === "win32") {
-    const r = await runWindowsElevatedCmdC(FRESHCLAM_BIN, { timeout: FRESHCLAM_TIMEOUT_MS });
+    const r = await runWindowsElevatedCmdC(`"${freshclamBin()}"`, { timeout: FRESHCLAM_TIMEOUT_MS });
     return {
       ok: r.ok,
       stdout: r.stdout,
@@ -76,8 +77,8 @@ exit $code
  */
 async function runFreshclamWithOptionalElevation(onRetryNotice) {
   const terminalLogs = [];
-  const first = await runCmd(FRESHCLAM_BIN, [], { timeout: FRESHCLAM_TIMEOUT_MS });
-  terminalLogs.push(logFromRunCmd("freshclam (your user)", FRESHCLAM_BIN, [], first));
+  const first = await runCmd(freshclamBin(), [], { timeout: FRESHCLAM_TIMEOUT_MS });
+  terminalLogs.push(logFromRunCmd("freshclam (your user)", freshclamBin(), [], first));
 
   if (first.code === 0) {
     return {
@@ -130,7 +131,7 @@ async function runFreshclamWithOptionalElevation(onRetryNotice) {
   };
 }
 
-router.get("/api/actions/freshclam-stream", async (req, res) => {
+router.get("/api/actions/freshclam-stream", async (_req, res) => {
   if (freshclamStreamBusy) {
     return res.status(429).json({ error: "Another definition update is already running." });
   }
@@ -158,7 +159,7 @@ router.get("/api/actions/freshclam-stream", async (req, res) => {
     sseWrite(res, { type: "line", text: text.slice(0, 2000) });
   };
 
-  const child = spawn(FRESHCLAM_BIN, [], { cwd: SAFE_CWD, env: { ...process.env } });
+  const child = spawnTracked(freshclamBin(), []);
   let stdout = "";
   let stderr = "";
   let lineBuf = "";
@@ -188,7 +189,8 @@ router.get("/api/actions/freshclam-stream", async (req, res) => {
     freshclamStreamBusy = false;
   };
 
-  req.on("close", () => {
+  res.on("close", () => {
+    if (res.writableEnded) return;
     clientGone = true;
     stopBump();
     try {
@@ -199,15 +201,15 @@ router.get("/api/actions/freshclam-stream", async (req, res) => {
     releaseBusy();
   });
 
-  child.on("close", async (code, signal) => {
+  child.on("close", async (code) => {
     stopBump();
     if (lineBuf.trim()) sendLine(lineBuf);
 
     const fullOut = stdout;
     const fullErr = stderr;
-    const userExit = typeof code === "number" ? code : signal ? 1 : 1;
+    const userExit = typeof code === "number" ? code : 1;
     let terminalLogs = [
-      logFromRunCmd("freshclam (streamed run, your user)", FRESHCLAM_BIN, [], {
+      logFromRunCmd("freshclam (streamed run, your user)", freshclamBin(), [], {
         code: userExit,
         stdout: fullOut,
         stderr: fullErr,

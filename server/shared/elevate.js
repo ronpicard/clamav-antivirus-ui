@@ -5,36 +5,37 @@ import fsSync from "node:fs";
 import { execQuick, execService } from "./exec.js";
 import { ELEVATE_SERVICES } from "./environment.js";
 
+/** Long enough for someone to find and type an administrator password. */
+export const ELEVATED_TIMEOUT_MS = 120_000;
+
 /**
- * macOS: show native admin password dialog, then run bash script body.
+ * macOS: show the native admin password dialog, then run `scriptBody` as root.
  *
- * `osascript do shell script … with administrator privileges` runs /bin/sh as root, inheriting
- * the *parent's* cwd.  If that directory is deleted or TCC-protected, the shell-init getcwd()
- * call fails before any script code runs ("error retrieving current directory").
+ * `do shell script` inherits the parent's cwd and fails before running anything
+ * when that folder is deleted or TCC-protected, so the script goes to a file
+ * that is executed by absolute path and changes directory itself.
  *
- * Workaround: write the script to a temp file (world-readable) and tell osascript to execute
- * `/bin/bash /tmp/<file>` so that bash's own getcwd in shell-init doesn't matter (the file path
- * is absolute).  We also prepend `cd /tmp` in the script so brew/freshclam see a traversable cwd.
+ * The file lives in a fresh 0700 directory. A predictable name in /tmp would let
+ * another local user create it first and have their own code run as root.
  */
 export async function runDarwinAdminBash(scriptBody, execOpts = {}) {
-  const userHome = os.homedir();
-  const homeQ = bashSingleQuote(userHome);
-  const fullScript = `#!/bin/bash
-cd /tmp 2>/dev/null || cd / 2>/dev/null || true
-export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\$PATH"
+  const homeQ = bashSingleQuote(os.homedir());
+  const script = `#!/bin/bash
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 export HOME=${homeQ}
 export TMPDIR="/private/tmp"
-cd ${homeQ} 2>/dev/null || cd /private/tmp 2>/dev/null || cd /tmp 2>/dev/null || cd / 2>/dev/null || true
+cd ${homeQ} 2>/dev/null || cd /private/tmp 2>/dev/null || cd /
 ${scriptBody}
 `;
-  const tmpFile = path.join("/tmp", `.clamav-gui-admin-${process.pid}-${Date.now()}.sh`);
-  await fs.writeFile(tmpFile, fullScript, { mode: 0o755 });
+  const privateDir = await fs.mkdtemp(path.join(os.tmpdir(), "clamav-control-"));
   try {
-    const shellCmd = `/bin/bash ${bashSingleQuote(tmpFile)}`;
+    const scriptPath = path.join(privateDir, "admin.sh");
+    await fs.writeFile(scriptPath, script, { mode: 0o600, flag: "wx" });
+    const shellCmd = `/bin/bash ${bashSingleQuote(scriptPath)}`;
     const appleScript = `do shell script ${JSON.stringify(shellCmd)} with administrator privileges`;
     return await execService("/usr/bin/osascript", ["-e", appleScript], execOpts);
   } finally {
-    fs.unlink(tmpFile).catch(() => {});
+    await fs.rm(privateDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -46,10 +47,25 @@ export async function resolvePkexec() {
   return line || null;
 }
 
-/** Windows: run `cmd /c <line>` with UAC; returns child exit code via PowerShell. */
+/**
+ * PowerShell that runs `cmd /c <line>` elevated and returns its exit code.
+ * PowerShell does not treat backslash as an escape character, so the line is
+ * passed as a single-quoted literal (where only `'` needs doubling).
+ */
+export function windowsElevationScript(line) {
+  const literal = `'${line.replace(/'/g, "''")}'`;
+  return `$p = Start-Process -FilePath cmd.exe -ArgumentList '/c',${literal} -Verb RunAs -PassThru -Wait; if ($null -eq $p -or $null -eq $p.ExitCode) { exit 1 } else { exit $p.ExitCode }`;
+}
+
+/** Windows: run `cmd /c <line>` with a UAC prompt. */
 export async function runWindowsElevatedCmdC(line, execOpts = {}) {
-  const ps = `$p = Start-Process -FilePath cmd.exe -ArgumentList '/c',${JSON.stringify(line)} -Verb RunAs -PassThru -Wait; if ($null -eq $p -or $null -eq $p.ExitCode) { exit 1 } else { exit $p.ExitCode }`;
-  return execService("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], execOpts);
+  // Base64 UTF-16LE avoids a second round of quoting on the command line.
+  const encoded = Buffer.from(windowsElevationScript(line), "utf16le").toString("base64");
+  return execService(
+    "powershell.exe",
+    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+    execOpts,
+  );
 }
 
 export function bashSingleQuote(s) {

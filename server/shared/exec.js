@@ -16,11 +16,12 @@ export function runCmd(cmd, args, opts = {}) {
     });
     let stdout = "";
     let stderr = "";
-    child.stdout?.on("data", (d) => {
-      stdout += d.toString();
+    // setEncoding keeps multi-byte characters intact across chunk boundaries.
+    child.stdout?.setEncoding("utf8").on("data", (text) => {
+      stdout += text;
     });
-    child.stderr?.on("data", (d) => {
-      stderr += d.toString();
+    child.stderr?.setEncoding("utf8").on("data", (text) => {
+      stderr += text;
     });
     child.on("error", (e) => {
       if (!settled) {
@@ -36,6 +37,12 @@ export function runCmd(cmd, args, opts = {}) {
     });
   });
 }
+
+/**
+ * Whether the tool behind a runCmd result exists. Its exit code does not tell:
+ * clamdscan fails even `--version` while clamd.conf is missing.
+ */
+export const wasStarted = (result) => result.code !== -1;
 
 export async function execQuick(cmd, args) {
   try {

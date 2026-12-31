@@ -1,8 +1,8 @@
-import { runCmd } from "../shared/exec.js";
+import { runCmd, wasStarted } from "../shared/exec.js";
 import {
-  CLAMDSCAN_BIN,
+  clamdscanBin,
   CLAMD_CONF,
-  FRESHCLAM_BIN,
+  freshclamBin,
   FRESHCLAM_CONF,
   QUARANTINE_DIR,
   SCAN_ROOT,
@@ -13,39 +13,38 @@ import {
   tryClamdPing,
 } from "./clamd-service.js";
 import { getFirewallStatus } from "./firewall.js";
-import { getRealtimeProtectionState, rtSnapshot } from "./realtime.js";
+import { rtSnapshot } from "./realtime.js";
+import { definitionsStatus } from "./definitions.js";
 import { getDnsStatus } from "./dns.js";
 import { fullSystemScanRoot, standardScanDirs } from "./scan-targets.js";
 import { createAsyncRouter } from "../shared/async-router.js";
 
 export const router = createAsyncRouter();
 
+/** Cheap liveness check for the desktop shell; /api/health runs a dozen commands. */
+router.get("/api/ready", (_req, res) => {
+  res.json({ ok: true });
+});
+
 router.get("/api/health", async (_req, res) => {
-  const clamd = await runCmd(CLAMDSCAN_BIN, ["--version"]).catch((e) => ({
-    code: 1,
-    stdout: "",
-    stderr: String(e),
-  }));
-  const fresh = await runCmd(FRESHCLAM_BIN, ["--version"]).catch((e) => ({
-    code: 1,
-    stdout: "",
-    stderr: String(e),
-  }));
-  const freshOnPath = !(fresh.stderr || "").includes("ENOENT");
-  const [pingResult, firewall, clamdService, realtime, clamdConn, dns] = await Promise.all([
+  const [clamd, fresh, pingResult, firewall, clamdService, clamdConn, dns, definitions] = await Promise.all([
+    runCmd(clamdscanBin(), ["--version"]),
+    runCmd(freshclamBin(), ["--version"]),
     tryClamdPing(),
     getFirewallStatus(),
     getClamdServiceState(),
-    getRealtimeProtectionState(),
     parseClamdConnectionFromDisk(),
     getDnsStatus(),
+    definitionsStatus(),
   ]);
   const daemonResponding = pingResult.ok;
   res.json({
     ok: true,
     clamav: {
-      clamdscanInstalled: clamd.code === 0 || clamd.stdout.includes("ClamAV"),
-      freshclamInstalled: freshOnPath || fresh.code === 0 || String(fresh.stdout + fresh.stderr).includes("ClamAV"),
+      clamdscanInstalled: wasStarted(clamd),
+      freshclamInstalled: wasStarted(fresh),
+      definitionsInstalled: definitions.installed,
+      definitionsUpdatedAt: definitions.updatedAt,
       daemonResponding,
       pingMethod: pingResult.method || null,
       pingError: daemonResponding ? null : pingResult.detail || null,
@@ -56,7 +55,6 @@ router.get("/api/health", async (_req, res) => {
       ...clamdService,
       socketOk: daemonResponding,
     },
-    realtimeProtection: realtime,
     realtimeMonitor: rtSnapshot(),
     paths: {
       clamdConf: CLAMD_CONF,

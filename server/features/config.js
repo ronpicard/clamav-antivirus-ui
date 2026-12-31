@@ -8,10 +8,33 @@ export const router = createAsyncRouter();
 
 const defaultsDir = path.join(import.meta.dirname, "..", "defaults");
 
+/**
+ * The starter files use Debian paths. Point them at the folders this platform's
+ * ClamAV actually uses, otherwise a reset leaves the daemon unable to start.
+ */
+export function localizeDefaultConf(content, platform, confPath) {
+  if (platform === "darwin") {
+    const prefix = confPath.replace(/\/etc\/clamav\/[^/]+$/, "");
+    return content
+      .replace(/\/(?:var\/)?run\/clamav|\/var\/(?:lib|log)\/clamav/g, (dir) =>
+        `${prefix}${dir.replace(/^\/run\//, "/var/run/")}`,
+      )
+      .replaceAll("/clamd.ctl", "/clamd.sock");
+  }
+  if (platform === "win32") {
+    const dir = path.win32.dirname(confPath);
+    return content
+      .replace(/^(LocalSocket|FixStaleSocket|PidFile|NotifyClamd) .*\n/gm, "")
+      .replaceAll("/var/lib/clamav", path.win32.join(dir, "database"))
+      .replaceAll("/var/log/clamav/clamd.log", path.win32.join(dir, "clamd.log"));
+  }
+  return content;
+}
+
 async function loadDefaultConf(which) {
-  const name = which === "freshclam" ? "freshclam.conf" : "clamd.conf";
-  const p = path.join(defaultsDir, name);
-  return await fs.readFile(p, "utf8");
+  const confPath = which === "freshclam" ? FRESHCLAM_CONF : CLAMD_CONF;
+  const content = await fs.readFile(path.join(defaultsDir, `${which}.conf`), "utf8");
+  return localizeDefaultConf(content, process.platform, confPath);
 }
 
 router.get("/api/config/:which", async (req, res) => {

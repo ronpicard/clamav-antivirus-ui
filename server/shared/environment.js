@@ -1,9 +1,6 @@
 import path from "node:path";
 import fsSync from "node:fs";
 import os from "node:os";
-import { fileURLToPath } from "node:url";
-
-export const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 function hostDefaultConfPaths() {
   const pl = process.platform;
@@ -52,7 +49,7 @@ export const QUARANTINE_DIR = process.env.QUARANTINE_DIR || path.join(os.homedir
 export const ELEVATE_SERVICES = process.env.CLAMAV_GUI_NO_ELEVATE !== "1";
 
 export const clientDist =
-  process.env.CLIENT_DIST || path.join(__dirname, "..", "..", "client", "dist");
+  process.env.CLIENT_DIST || path.join(import.meta.dirname, "..", "..", "client", "dist");
 
 export const SAFE_CWD = (() => {
   const home = os.homedir();
@@ -104,11 +101,10 @@ function resolveBinary(name) {
   return name;
 }
 
-export const CLAMDSCAN_BIN = resolveBinary("clamdscan");
-
-export const CLAMSCAN_BIN = resolveBinary("clamscan");
-
-export const FRESHCLAM_BIN = resolveBinary("freshclam");
+// Resolved on every use: ClamAV may be installed or removed while the app runs.
+export const clamdscanBin = () => resolveBinary("clamdscan");
+export const clamscanBin = () => resolveBinary("clamscan");
+export const freshclamBin = () => resolveBinary("freshclam");
 
 // clamdscan file handoff: --fdpass (Unix fd-passing) does not exist on the
 // Windows build; stream file contents over the clamd socket there instead.

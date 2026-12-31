@@ -1,6 +1,6 @@
 //! Native port of `GET /api/scan/history`.
 //!
-//! Mirrors `server/index.js` § `readHistoryFile()` and the matching route.
+//! Mirrors `readHistoryFile()` in `server/features/scan.js` and the matching route.
 //! On read errors or missing file we return an empty list (parity with
 //! Express).
 

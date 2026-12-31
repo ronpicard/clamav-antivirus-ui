@@ -1,460 +1,281 @@
+import crypto from "node:crypto";
 import fsSync from "node:fs";
+import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { spawn } from "node:child_process";
-import { combineExecOutput, execQuick, execService, runCmd } from "../shared/exec.js";
-import {
-  BREW_RETRY_AFTER_PERMISSION_MS,
-  isLikelyPermissionFailure,
-  resolvePkexec,
-} from "../shared/elevate.js";
-import { logFromExecService } from "../shared/terminal-log.js";
-import {
-  CLAMD_CONF,
-  CLAMSCAN_BIN,
-  ELEVATE_SERVICES,
-  QUARANTINE_DIR,
-  SAFE_CWD,
-} from "../shared/environment.js";
-import { readFileSafeSync } from "../shared/files.js";
+import { runCmd } from "../shared/exec.js";
+import { clamscanBin, QUARANTINE_DIR } from "../shared/environment.js";
+import { spawnTracked } from "../shared/child-processes.js";
+import { isInside, withoutNestedPaths } from "../shared/paths.js";
 import { createAsyncRouter } from "../shared/async-router.js";
+import { databaseArgs } from "./clamscan-args.js";
+import { parseScanOutputLine } from "./scan-output.js";
 
 export const router = createAsyncRouter();
 
-export async function getRealtimeProtectionState() {
-  const pl = process.platform;
-  const monitor = realtimeState.running;
-  const method = realtimeState.method;
+const EVENT_RING_SIZE = 200;
+const SCAN_CONCURRENCY = 2;
+const SCAN_TIMEOUT_MS = 60_000;
+/** Wait for a file to stop changing, so a download is scanned once, when complete. */
+const SETTLE_MS = 500;
+const TRUST_RESTORED_MS = 60_000;
 
-  if (monitor) {
-    const methodLabel = { fswatch: "fswatch (ESF)", inotifywait: "inotifywait", "node-fswatch": "Node.js watcher" };
-    return {
-      available: true,
-      running: true,
-      detail: `Built-in monitor active (${methodLabel[method] || method})`,
-      unit: method,
-    };
-  }
+const SKIPPED_EXTENSIONS = new Set([".log", ".tmp", ".swp", ".lock", ".pid", ".sock"]);
+const SKIPPED_DIRS = [QUARANTINE_DIR, "/proc", "/sys", "/dev"];
+/** Folders clamscan unpacks archives into; scanning those would never end. */
+const CLAMSCAN_TEMP = /-scantemp\.|(^|[\\/])clamav-[0-9a-f]{16,}/;
 
-  if (pl === "linux") {
-    const which = await execQuick("which", ["clamonacc"]);
-    if (which.ok && which.stdout.trim()) {
-      for (const unit of ["clamav-clamonacc", "clamonacc"]) {
-        const st = await execQuick("systemctl", ["is-active", unit]);
-        if (st.ok && st.stdout.trim() === "active") {
-          return { available: true, running: true, unit, detail: "systemd reports active" };
-        }
-      }
-      const pg = await execQuick("pgrep", ["-x", "clamonacc"]);
-      if (pg.ok && pg.stdout.trim()) {
-        return { available: true, running: true, unit: "clamonacc", detail: "process running" };
-      }
-    }
-  }
-
-  const methodHint = pl === "darwin" ? "fswatch or built-in watcher" : pl === "win32" ? "built-in watcher" : "inotifywait or built-in watcher";
-  return { available: true, running: false, detail: `Not active — start from the Real-time tab (${methodHint})` };
-}
-
-async function runRealtimeAction(action) {
-  if (!["start", "stop"].includes(action)) {
-    return { ok: false, error: "Invalid action", terminalLogs: [] };
-  }
-  if (process.platform !== "linux") {
-    return {
-      ok: false,
-      error: "Real-time (clamonacc) control is only wired for Linux systemd",
-      terminalLogs: [],
-    };
-  }
-  const terminalLogs = [];
-  const pk = await resolvePkexec();
-  const attempts = [];
-  for (const unit of ["clamav-clamonacc", "clamonacc"]) {
-    const rUser = await execService("systemctl", [action, unit]);
-    terminalLogs.push(
-      logFromExecService(`systemctl ${action} (${unit}, user)`, "systemctl", [action, unit], rUser),
-    );
-    if (rUser.ok) return { ok: true, unit, elevated: false, terminalLogs };
-    attempts.push(`user ${unit}: ${combineExecOutput(rUser) || "failed"}`);
-    if (ELEVATE_SERVICES && pk && isLikelyPermissionFailure(combineExecOutput(rUser))) {
-      await new Promise((r) => setTimeout(r, BREW_RETRY_AFTER_PERMISSION_MS));
-      const rPk = await execService(pk, ["systemctl", action, unit]);
-      terminalLogs.push(
-        logFromExecService(`pkexec systemctl ${action} (${unit})`, pk, ["systemctl", action, unit], rPk, {
-          elevated: true,
-        }),
-      );
-      if (rPk.ok) return { ok: true, unit, elevated: true, terminalLogs };
-      attempts.push(`pkexec ${unit}: ${combineExecOutput(rPk) || "failed"}`);
-    }
-  }
-  return { ok: false, error: attempts.join("\n"), elevated: false, terminalLogs };
-}
-
-// ─── Real-time file monitoring engine ─────────────────────────────────────────
-
-const realtimeState = {
+const monitor = {
   running: false,
-  method: null,         // "fswatch" | "clamonacc" | "fswatch-node" | "inotifywait"
-  pid: null,
+  method: null, // "fswatch" | "inotifywait" | "node-fswatch"
   watchedDirs: [],
   filesScanned: 0,
   threatsFound: 0,
-  lastEvent: null,      // { file, status, detail, ts }
-  events: [],           // ring buffer of last 200 events
+  lastEvent: null,
+  events: [],
   startedAt: null,
   error: null,
-  child: null,          // internal, not serialised
-  scanQueue: [],        // internal
-  scanBusy: false,      // internal
-  sseClients: new Set(),
 };
 
-const RT_EVENT_RING_SIZE = 200;
+/** The active backend: `{ close() }`. Late events from a previous one are ignored. */
+let watcher = null;
+let draining = false;
+const queue = new Set();
+const settling = new Map();
+const sseClients = new Set();
+/** sha256 → expiry, for files the user has just taken out of quarantine. */
+const trusted = new Map();
 
-const RT_SCAN_CONCURRENCY = 2;
+function sendToClients(payload) {
+  for (const client of sseClients) {
+    try {
+      client.write(`data: ${JSON.stringify(payload)}\n\n`);
+    } catch {
+      /* client went away; its close handler removes it */
+    }
+  }
+}
 
-function rtPushEvent(evt) {
-  realtimeState.events.push(evt);
-  if (realtimeState.events.length > RT_EVENT_RING_SIZE) {
-    realtimeState.events = realtimeState.events.slice(-RT_EVENT_RING_SIZE);
-  }
-  realtimeState.lastEvent = evt;
-  for (const client of realtimeState.sseClients) {
-    try { client.write(`data: ${JSON.stringify(evt)}\n\n`); } catch { /* ignore */ }
-  }
+function pushEvent(event) {
+  const stamped = { file: null, detail: null, ts: Date.now(), ...event };
+  monitor.events.push(stamped);
+  if (monitor.events.length > EVENT_RING_SIZE) monitor.events.shift();
+  monitor.lastEvent = stamped;
+  sendToClients({
+    ...stamped,
+    filesScanned: monitor.filesScanned,
+    threatsFound: monitor.threatsFound,
+  });
 }
 
 export function rtSnapshot() {
-  return {
-    running: realtimeState.running,
-    method: realtimeState.method,
-    watchedDirs: realtimeState.watchedDirs,
-    filesScanned: realtimeState.filesScanned,
-    threatsFound: realtimeState.threatsFound,
-    lastEvent: realtimeState.lastEvent,
-    startedAt: realtimeState.startedAt,
-    error: realtimeState.error,
-  };
+  const { events: _events, ...snapshot } = monitor;
+  return snapshot;
 }
 
-async function rtScanFile(filePath) {
-  if (!filePath || !fsSync.existsSync(filePath)) return;
-  let st;
-  try { st = fsSync.statSync(filePath); } catch { return; }
-  if (st.isDirectory() || st.size === 0) return;
+async function hashFile(filePath) {
+  const hash = crypto.createHash("sha256");
+  for await (const chunk of fsSync.createReadStream(filePath)) hash.update(chunk);
+  return hash.digest("hex");
+}
 
-  realtimeState.filesScanned++;
-  const evt = { file: filePath, status: "scanning", detail: null, ts: Date.now() };
+/**
+ * Don't re-quarantine a file the user is restoring. Matched by content, since
+ * the restored copy may get a new name and modification time.
+ */
+export async function trustRestoredFile(filePath) {
+  if (!monitor.running) return;
+  trusted.set(await hashFile(filePath), Date.now() + TRUST_RESTORED_MS);
+}
 
-  const bin = CLAMSCAN_BIN;
-  if (!bin || !fsSync.existsSync(bin)) {
-    evt.status = "error";
-    evt.detail = "clamscan not found";
-    rtPushEvent(evt);
+async function isTrusted(filePath) {
+  for (const [hash, expiry] of trusted) {
+    if (expiry < Date.now()) trusted.delete(hash);
+  }
+  return trusted.size > 0 && trusted.has(await hashFile(filePath));
+}
+
+/** Map a finished clamscan run to an event status; file names never decide it. */
+export function classifyRealtimeResult({ code, stdout, stderr }) {
+  if (code === 0) return { status: "clean", detail: null };
+  if (code === 1) {
+    const found = stdout
+      .split(/\r?\n/)
+      .map(parseScanOutputLine)
+      .find((line) => line?.kind === "found");
+    return { status: "threat", detail: found?.detail.replace(/ FOUND$/, "") ?? "Threat detected" };
+  }
+  if (/ENOENT/.test(stderr)) return { status: "error", detail: "clamscan not found" };
+  return { status: "error", detail: `exit ${code}: ${(stderr || stdout).trim().slice(0, 200)}` };
+}
+
+async function scanFile(filePath) {
+  const stat = await fs.stat(filePath).catch(() => null);
+  if (!stat?.isFile() || stat.size === 0) return;
+  if (await isTrusted(filePath).catch(() => false)) {
+    const detail = `${path.basename(filePath)} was restored from quarantine, so it was not rescanned`;
+    pushEvent({ file: filePath, status: "info", detail });
     return;
   }
 
-  const args = ["-v", "--stdout", "--no-summary"];
-  try { fsSync.mkdirSync(QUARANTINE_DIR, { recursive: true }); } catch { /* ignore */ }
-  args.push(`--move=${QUARANTINE_DIR}`);
-
-  const confContent = readFileSafeSync(CLAMD_CONF);
-  if (confContent) {
-    const dbMatch = confContent.match(/^\s*DatabaseDirectory\s+(.+)$/im);
-    if (dbMatch) {
-      const dbDir = dbMatch[1].trim();
-      if (fsSync.existsSync(dbDir)) args.push("--database", dbDir);
-    }
-  }
-
-  args.push(filePath);
-
+  let result;
   try {
-    const result = await runCmd(bin, args, { timeout: 60000 });
-    const out = (result.stdout || "") + (result.stderr || "");
-    if (result.code === 1 || /FOUND/i.test(out)) {
-      evt.status = "threat";
-      const m = out.match(/:\s*(.+)\s+FOUND/);
-      evt.detail = m ? m[1].trim() : "Threat detected";
-      realtimeState.threatsFound++;
-    } else if (result.code === 0) {
-      evt.status = "clean";
-    } else {
-      evt.status = "error";
-      evt.detail = `exit ${result.code}: ${(result.stderr || "").slice(0, 200)}`;
+    await fs.mkdir(QUARANTINE_DIR, { recursive: true });
+    const args = ["-v", "--stdout", "--no-summary", `--move=${QUARANTINE_DIR}`, ...databaseArgs(), filePath];
+    result = classifyRealtimeResult(await runCmd(clamscanBin(), args, { timeout: SCAN_TIMEOUT_MS }));
+  } catch (error) {
+    result = { status: "error", detail: String(error).slice(0, 200) };
+  }
+  if (result.status !== "error") monitor.filesScanned++;
+  if (result.status === "threat") monitor.threatsFound++;
+  pushEvent({ file: filePath, ...result });
+}
+
+async function drainQueue() {
+  if (draining) return;
+  draining = true;
+  try {
+    while (queue.size > 0) {
+      const batch = [...queue].slice(0, SCAN_CONCURRENCY);
+      for (const file of batch) queue.delete(file);
+      await Promise.all(batch.map(scanFile));
     }
-  } catch (e) {
-    evt.status = "error";
-    evt.detail = String(e).slice(0, 200);
+  } finally {
+    draining = false;
   }
-  evt.ts = Date.now();
-  rtPushEvent(evt);
 }
 
-async function rtDrainQueue() {
-  if (realtimeState.scanBusy) return;
-  realtimeState.scanBusy = true;
-  while (realtimeState.scanQueue.length > 0 && realtimeState.running) {
-    const batch = realtimeState.scanQueue.splice(0, RT_SCAN_CONCURRENCY);
-    await Promise.all(batch.map((f) => rtScanFile(f)));
-  }
-  realtimeState.scanBusy = false;
+export function shouldSkipRealtimePath(filePath) {
+  return (
+    SKIPPED_EXTENSIONS.has(path.extname(filePath).toLowerCase()) ||
+    CLAMSCAN_TEMP.test(filePath) ||
+    SKIPPED_DIRS.some((dir) => isInside(dir, filePath))
+  );
 }
 
-function rtEnqueueFile(filePath) {
-  if (!realtimeState.running) return;
-  const ext = path.extname(filePath).toLowerCase();
-  const skipExts = new Set([".log", ".tmp", ".swp", ".lock", ".pid", ".sock"]);
-  if (skipExts.has(ext)) return;
-  const skipPaths = [QUARANTINE_DIR, "/proc", "/sys", "/dev"];
-  if (skipPaths.some((p) => filePath.startsWith(p))) return;
-  realtimeState.scanQueue.push(filePath);
-  void rtDrainQueue();
+/** Queue a file once it has been quiet for SETTLE_MS; repeated events restart the wait. */
+function fileChanged(filePath) {
+  if (!monitor.running || shouldSkipRealtimePath(filePath)) return;
+  clearTimeout(settling.get(filePath));
+  const timer = setTimeout(() => {
+    settling.delete(filePath);
+    queue.add(filePath);
+    void drainQueue();
+  }, SETTLE_MS);
+  settling.set(filePath, timer);
 }
 
-function rtDefaultWatchDirs() {
+function defaultWatchDirs() {
   const home = os.homedir();
-  const dirs = [
-    path.join(home, "Downloads"),
-    path.join(home, "Documents"),
-    path.join(home, "Desktop"),
-  ];
-  if (process.platform === "darwin") {
-    dirs.push(path.join(home, "Applications"));
-  }
-  if (process.platform === "win32") {
-    const appData = process.env.APPDATA;
-    if (appData) dirs.push(path.join(appData, "..\\Local\\Temp"));
-  } else {
-    dirs.push("/tmp");
-  }
-  return dirs.filter((d) => {
-    try { return fsSync.statSync(d).isDirectory(); } catch { return false; }
-  });
+  const dirs = ["Downloads", "Documents", "Desktop"].map((name) => path.join(home, name));
+  if (process.platform === "darwin") dirs.push(path.join(home, "Applications"));
+  dirs.push(process.platform === "win32" ? os.tmpdir() : "/tmp");
+  return dirs.filter(isDirectory);
 }
 
-// --- macOS: fswatch backend (ESF-aware when available) ---
-function rtStartFswatch(dirs) {
-  const fswatchPath = ["/opt/homebrew/bin/fswatch", "/usr/local/bin/fswatch"]
-    .find((p) => fsSync.existsSync(p));
-  if (!fswatchPath) return null;
+function isDirectory(dir) {
+  return fsSync.statSync(dir, { throwIfNoEntry: false })?.isDirectory() ?? false;
+}
 
-  const args = [
-    "--recursive",
-    "--event", "Created",
-    "--event", "Updated",
-    "--event", "MovedTo",
-    "--event", "Renamed",
-    "--batch-marker=---BATCH---",
-    ...dirs,
-  ];
+function firstExisting(paths) {
+  return paths.find((candidate) => fsSync.existsSync(candidate));
+}
 
-  const child = spawn(fswatchPath, args, {
-    cwd: SAFE_CWD,
-    env: process.env,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-
-  let lineBuf = "";
+/** A backend that prints one changed path per line. */
+function watchWithTool(bin, args) {
+  const child = spawnTracked(bin, args, { stdio: ["ignore", "pipe", "ignore"] });
+  const handle = { close: () => child.kill("SIGTERM") };
+  let pending = "";
+  child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
-    lineBuf += chunk.toString();
-    const lines = lineBuf.split("\n");
-    lineBuf = lines.pop() || "";
-    for (const line of lines) {
-      const f = line.trim();
-      if (!f || f === "---BATCH---") continue;
-      rtEnqueueFile(f);
-    }
+    if (watcher !== handle) return;
+    const lines = (pending + chunk).split("\n");
+    pending = lines.pop();
+    for (const line of lines) if (line) fileChanged(line);
   });
-
-  child.on("error", (e) => {
-    realtimeState.error = `fswatch error: ${e.message}`;
-    rtStop();
-  });
-
-  child.on("exit", (code) => {
-    if (realtimeState.running && realtimeState.method === "fswatch") {
-      realtimeState.error = `fswatch exited unexpectedly (code ${code})`;
-      realtimeState.running = false;
-      realtimeState.child = null;
-    }
-  });
-
-  return child;
+  const fail = (reason) => {
+    // A watcher that was stopped on purpose, or already replaced, is not a failure.
+    if (watcher !== handle) return;
+    stop(`${path.basename(bin)} ${reason}`);
+  };
+  child.on("error", (error) => fail(`error: ${error.message}`));
+  child.on("exit", (code) => fail(`exited unexpectedly (code ${code})`));
+  return handle;
 }
 
-// --- Linux: inotifywait backend ---
-function rtStartInotifywait(dirs) {
-  const bin = ["/usr/bin/inotifywait", "/usr/local/bin/inotifywait"]
-    .find((p) => fsSync.existsSync(p));
-  if (!bin) return null;
-
-  const args = [
-    "-m", "-r",
-    "-e", "create,close_write,moved_to",
-    "--format", "%w%f",
-    ...dirs,
-  ];
-
-  const child = spawn(bin, args, {
-    cwd: SAFE_CWD,
-    env: process.env,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-
-  let lineBuf = "";
-  child.stdout.on("data", (chunk) => {
-    lineBuf += chunk.toString();
-    const lines = lineBuf.split("\n");
-    lineBuf = lines.pop() || "";
-    for (const line of lines) {
-      const f = line.trim();
-      if (f) rtEnqueueFile(f);
-    }
-  });
-
-  child.on("error", (e) => {
-    realtimeState.error = `inotifywait error: ${e.message}`;
-    rtStop();
-  });
-
-  child.on("exit", (code) => {
-    if (realtimeState.running && realtimeState.method === "inotifywait") {
-      realtimeState.error = `inotifywait exited unexpectedly (code ${code})`;
-      realtimeState.running = false;
-      realtimeState.child = null;
-    }
-  });
-
-  return child;
-}
-
-// --- Windows / universal fallback: Node.js fs.watch ---
-const nodeWatchers = [];
-
-function rtStartNodeWatch(dirs) {
+function watchWithNode(dirs) {
+  const watchers = [];
   for (const dir of dirs) {
     try {
-      const w = fsSync.watch(dir, { recursive: true }, (eventType, filename) => {
-        if (!filename) return;
-        const full = path.join(dir, filename);
-        if (eventType === "rename" || eventType === "change") {
-          setTimeout(() => {
-            try {
-              if (fsSync.existsSync(full) && fsSync.statSync(full).isFile()) {
-                rtEnqueueFile(full);
-              }
-            } catch { /* file may have been deleted */ }
-          }, 200);
-        }
+      const w = fsSync.watch(dir, { recursive: true }, (_type, name) => {
+        if (name) fileChanged(path.join(dir, name));
       });
-      nodeWatchers.push(w);
-    } catch { /* dir may not be watchable */ }
+      // Without a listener, a watched folder being deleted would crash the helper.
+      w.on("error", () => w.close());
+      watchers.push(w);
+    } catch {
+      /* this folder can't be watched; the others still can */
+    }
   }
-  return nodeWatchers.length > 0;
+  return watchers.length ? { close: () => watchers.forEach((w) => w.close()) } : null;
 }
 
-function rtStopNodeWatchers() {
-  while (nodeWatchers.length) {
-    try { nodeWatchers.pop().close(); } catch { /* ignore */ }
+function openWatcher(dirs) {
+  if (process.platform === "darwin") {
+    const bin = firstExisting(["/opt/homebrew/bin/fswatch", "/usr/local/bin/fswatch"]);
+    const events = ["Created", "Updated", "MovedTo", "Renamed"].flatMap((name) => ["--event", name]);
+    if (bin) return { method: "fswatch", handle: watchWithTool(bin, ["--recursive", ...events, ...dirs]) };
   }
+  if (process.platform === "linux") {
+    const bin = firstExisting(["/usr/bin/inotifywait", "/usr/local/bin/inotifywait"]);
+    const args = ["-m", "-r", "-e", "create,close_write,moved_to", "--format", "%w%f", ...dirs];
+    if (bin) return { method: "inotifywait", handle: watchWithTool(bin, args) };
+  }
+  return { method: "node-fswatch", handle: watchWithNode(dirs) };
 }
 
-// --- Orchestrator ---
-function rtStart(customDirs) {
-  if (realtimeState.running) return { ok: false, error: "Already running" };
-
-  const dirs = customDirs?.length ? customDirs : rtDefaultWatchDirs();
+function start(requestedDirs) {
+  if (monitor.running) return { ok: false, error: "Already running" };
+  const dirs = withoutNestedPaths(requestedDirs ?? defaultWatchDirs());
   if (!dirs.length) return { ok: false, error: "No valid directories to watch" };
+  const { method, handle } = openWatcher(dirs);
+  if (!handle) return { ok: false, error: "No file watching backend available" };
 
-  realtimeState.watchedDirs = dirs;
-  realtimeState.filesScanned = 0;
-  realtimeState.threatsFound = 0;
-  realtimeState.events = [];
-  realtimeState.lastEvent = null;
-  realtimeState.error = null;
-  realtimeState.scanQueue = [];
-  realtimeState.scanBusy = false;
-  realtimeState.startedAt = Date.now();
-
-  const pl = process.platform;
-
-  if (pl === "darwin") {
-    const child = rtStartFswatch(dirs);
-    if (child) {
-      realtimeState.running = true;
-      realtimeState.method = "fswatch";
-      realtimeState.child = child;
-      realtimeState.pid = child.pid;
-      rtPushEvent({ file: null, status: "info", detail: `Real-time monitoring started (fswatch, ${dirs.length} dirs)`, ts: Date.now() });
-      return { ok: true, method: "fswatch", dirs };
-    }
-    // fallback to node watcher
-  }
-
-  if (pl === "linux") {
-    const child = rtStartInotifywait(dirs);
-    if (child) {
-      realtimeState.running = true;
-      realtimeState.method = "inotifywait";
-      realtimeState.child = child;
-      realtimeState.pid = child.pid;
-      rtPushEvent({ file: null, status: "info", detail: `Real-time monitoring started (inotifywait, ${dirs.length} dirs)`, ts: Date.now() });
-      return { ok: true, method: "inotifywait", dirs };
-    }
-  }
-
-  // Universal fallback: Node.js fs.watch
-  const ok = rtStartNodeWatch(dirs);
-  if (ok) {
-    realtimeState.running = true;
-    realtimeState.method = "node-fswatch";
-    realtimeState.child = null;
-    realtimeState.pid = null;
-    rtPushEvent({ file: null, status: "info", detail: `Real-time monitoring started (Node.js watcher, ${dirs.length} dirs)`, ts: Date.now() });
-    return { ok: true, method: "node-fswatch", dirs };
-  }
-
-  return { ok: false, error: "No file watching backend available" };
+  watcher = handle;
+  Object.assign(monitor, {
+    running: true,
+    method,
+    watchedDirs: dirs,
+    filesScanned: 0,
+    threatsFound: 0,
+    events: [],
+    startedAt: Date.now(),
+    error: null,
+  });
+  pushEvent({ status: "info", detail: `Real-time monitoring started (${method}, ${dirs.length} dirs)` });
+  return { ok: true, method, dirs };
 }
 
-function rtStop() {
-  if (!realtimeState.running && !realtimeState.child && nodeWatchers.length === 0) {
-    return { ok: false, error: "Not running" };
-  }
-
-  if (realtimeState.child) {
-    try { realtimeState.child.kill("SIGTERM"); } catch { /* ignore */ }
-    realtimeState.child = null;
-  }
-  rtStopNodeWatchers();
-
-  realtimeState.running = false;
-  realtimeState.pid = null;
-  realtimeState.scanQueue = [];
-
-  rtPushEvent({ file: null, status: "info", detail: "Real-time monitoring stopped", ts: Date.now() });
-
-  for (const client of realtimeState.sseClients) {
-    try { client.write(`data: ${JSON.stringify({ type: "stopped" })}\n\n`); client.end(); } catch { /* ignore */ }
-  }
-  realtimeState.sseClients.clear();
-
+/** Stop watching. `error` is set when the backend failed rather than the user stopping it. */
+function stop(error = null) {
+  if (!monitor.running) return { ok: false, error: "Not running" };
+  const closing = watcher;
+  watcher = null;
+  closing.close();
+  for (const timer of settling.values()) clearTimeout(timer);
+  settling.clear();
+  queue.clear();
+  monitor.running = false;
+  monitor.error = error;
+  pushEvent({
+    status: error ? "error" : "info",
+    detail: error ? `Real-time monitoring stopped: ${error}` : "Real-time monitoring stopped",
+  });
+  sendToClients({ type: "stopped" });
+  for (const client of sseClients) client.end();
+  sseClients.clear();
   return { ok: true };
 }
-
-router.post("/api/actions/realtime", async (req, res) => {
-  const action = req.body?.action;
-  if (!["start", "stop"].includes(action)) {
-    return res.status(400).json({ ok: false, error: "action must be start or stop", terminalLogs: [] });
-  }
-  const r = await runRealtimeAction(action);
-  res.json(r);
-});
-
-// ─── Real-time monitoring API ─────────────────────────────────────────────────
 
 router.get("/api/realtime/status", (_req, res) => {
   res.json(rtSnapshot());
@@ -462,20 +283,26 @@ router.get("/api/realtime/status", (_req, res) => {
 
 router.post("/api/realtime/start", (req, res) => {
   const dirs = req.body?.dirs;
-  const r = rtStart(Array.isArray(dirs) && dirs.length ? dirs : undefined);
-  res.json(r);
+  if (dirs === undefined || dirs === null) return res.json(start());
+  const valid =
+    Array.isArray(dirs) &&
+    dirs.length > 0 &&
+    dirs.every((dir) => typeof dir === "string" && path.isAbsolute(dir) && isDirectory(dir));
+  if (!valid) {
+    return res.status(400).json({ ok: false, error: "dirs must be absolute paths of existing folders" });
+  }
+  res.json(start(dirs));
 });
 
 router.post("/api/realtime/stop", (_req, res) => {
-  const r = rtStop();
-  res.json(r);
+  res.json(stop());
 });
 
 router.get("/api/realtime/events", (_req, res) => {
-  res.json({ events: realtimeState.events });
+  res.json({ events: monitor.events });
 });
 
-router.get("/api/realtime/stream", (req, res) => {
+router.get("/api/realtime/stream", (_req, res) => {
   res.writeHead(200, {
     "Content-Type": "text/event-stream",
     "Cache-Control": "no-cache",
@@ -483,6 +310,6 @@ router.get("/api/realtime/stream", (req, res) => {
     "X-Accel-Buffering": "no",
   });
   res.write(`data: ${JSON.stringify({ type: "snapshot", ...rtSnapshot() })}\n\n`);
-  realtimeState.sseClients.add(res);
-  req.on("close", () => { realtimeState.sseClients.delete(res); });
+  sseClients.add(res);
+  res.on("close", () => sseClients.delete(res));
 });

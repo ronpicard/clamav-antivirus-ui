@@ -1,23 +1,14 @@
 import path from "node:path";
-import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import crypto from "node:crypto";
-import { spawn } from "node:child_process";
-import {
-  CLAMDSCAN_BIN,
-  CLAMDSCAN_PASS_FLAG,
-  CLAMD_CONF,
-  CLAMSCAN_BIN,
-  QUARANTINE_DIR,
-  SAFE_CWD,
-  SCAN_ROOT,
-} from "../shared/environment.js";
-import { readFileSafeSync } from "../shared/files.js";
+import { clamscanBin, QUARANTINE_DIR, SCAN_ROOT } from "../shared/environment.js";
+import { spawnTracked } from "../shared/child-processes.js";
+import { definitionsStatus } from "./definitions.js";
+import { databaseArgs } from "./clamscan-args.js";
 import { computeScanProgressDetails } from "./scan-progress.js";
 import { sseWrite, tailString } from "../shared/sse.js";
 import { parseScanOutputLine } from "./scan-output.js";
-import { countScanTargets, resolveScanRequest, scanTargetLabel } from "./scan-targets.js";
-import { runCmd } from "../shared/exec.js";
+import { countScanTargets, excludedScanDirs, resolveScanRequest, scanTargetLabel } from "./scan-targets.js";
 import { createAsyncRouter } from "../shared/async-router.js";
 
 export const router = createAsyncRouter();
@@ -28,39 +19,19 @@ const SCAN_HISTORY_MAX = 80;
 
 const scanSessions = new Map();
 
-/** Build clamdscan args for one-shot scanning (non-streaming). */
-async function buildClamdscanScanArgs(targetPath) {
-  if (fsSync.existsSync(CLAMD_CONF)) {
-    return ["--config-file", CLAMD_CONF, CLAMDSCAN_PASS_FLAG, "-v", targetPath];
-  }
-  return [CLAMDSCAN_PASS_FLAG, "-v", targetPath];
-}
-
-/** Build clamscan args for streaming per-file output in live scan sessions. */
+/** clamscan arguments for a live session: recursive, one output line per file. */
 function buildClamscanArgs(targets) {
-  const paths = Array.isArray(targets) ? targets : [targets];
-  const args = ["-r", "-v", "--stdout"];
-  if (fsSync.existsSync(CLAMD_CONF)) {
-    const r = readFileSafeSync(CLAMD_CONF);
-    if (r) {
-      const dbMatch = r.match(/^\s*DatabaseDirectory\s+(.+)$/im);
-      if (dbMatch) {
-        const dbDir = dbMatch[1].trim();
-        if (fsSync.existsSync(dbDir)) args.push("--database", dbDir);
-      }
-    }
-  }
-  try { fsSync.mkdirSync(QUARANTINE_DIR, { recursive: true }); } catch { /* ignore */ }
-  // Don't descend into the quarantine folder. It usually lives under a scanned
-  // dir (~/Documents), so without this every scan re-detects already-quarantined
-  // malware — inflating the infected count and having clamscan re-`--move` files
-  // onto themselves. `--exclude-dir` takes a POSIX regex matched against each
-  // directory path; anchor it to the (regex-escaped) quarantine path so it
-  // excludes that folder and its subtree only.
-  args.push(`--exclude-dir=^${regexEscape(QUARANTINE_DIR)}`);
-  args.push(`--move=${QUARANTINE_DIR}`);
-  args.push(...paths);
-  return args;
+  // --exclude-dir takes a POSIX regex that is matched against each folder path.
+  const exclusions = excludedScanDirs().map((dir) => `--exclude-dir=^${regexEscape(dir)}(/|$)`);
+  return [
+    "-r",
+    "-v",
+    "--stdout",
+    ...databaseArgs(),
+    ...exclusions,
+    `--move=${QUARANTINE_DIR}`,
+    ...targets,
+  ];
 }
 
 function regexEscape(s) {
@@ -87,8 +58,10 @@ function buildScanStatePayload(session) {
     filesPerSecond,
     currentFile: session.currentFile,
     infectedCount: session.infectedCount,
+    quarantinedCount: session.quarantinedCount,
+    skippedCount: session.skippedCount,
     scanLines: session.scanLines.slice(-200),
-    stdoutTail: tailString(session.stdout + session.stderr, 8000),
+    stdoutTail: tailString(session.output, 8000),
   };
 }
 
@@ -124,38 +97,57 @@ async function appendHistoryEntry(entry) {
 }
 
 const SCAN_LOG_MAX = 500;
+const FINDINGS_MAX = 1000;
+/** A full-system scan prints hundreds of megabytes; only the end is ever shown. */
+const OUTPUT_TAIL_CHARS = 12_000;
+const STATE_PUSH_INTERVAL_MS = 75;
 
-function feedScanChunk(session, chunk) {
-  session.lineBuf += chunk;
-  const parts = session.lineBuf.split(/\r?\n/);
-  session.lineBuf = parts.pop() || "";
-  for (const line of parts) {
-    const raw = line.trim();
-    if (!raw) continue;
-    const parsed = parseScanOutputLine(raw);
-    if (parsed) {
-      if (parsed.kind === "scanning") {
-        session.currentFile = parsed.filePath;
-      } else if (parsed.kind === "ok" || parsed.kind === "found" || parsed.kind === "skip") {
-        session.filesScanned++;
-        session.currentFile = parsed.filePath;
-        session.scanLines.push({ file: parsed.filePath, status: parsed.kind, detail: parsed.detail || null });
-      }
-      if (parsed.kind === "found") {
-        session.infectedCount++;
-        session.findings.push(`${parsed.filePath}: ${parsed.detail}`);
-      }
-    }
-    if (session.scanLines.length > SCAN_LOG_MAX) {
-      session.scanLines = session.scanLines.slice(-SCAN_LOG_MAX);
-    }
-    const now = Date.now();
-    const urgent = parsed?.kind === "found";
-    if (urgent || now - (session.lastSsePush || 0) >= 75) {
-      session.lastSsePush = now;
-      pushScanState(session);
+function handleScanLine(session, line) {
+  if (/^(LibClamAV )?Error:/i.test(line)) session.lastError = line.trim();
+  const parsed = parseScanOutputLine(line);
+  if (!parsed) return;
+  if (parsed.kind === "scanning") {
+    session.currentFile = parsed.filePath;
+  } else if (parsed.kind === "moved") {
+    session.quarantinedCount++;
+  } else {
+    session.filesScanned++;
+    session.currentFile = parsed.filePath;
+    session.scanLines.push({
+      file: parsed.filePath,
+      status: parsed.kind,
+      detail: parsed.detail || null,
+    });
+    if (session.scanLines.length > SCAN_LOG_MAX) session.scanLines.shift();
+  }
+  if (parsed.kind === "skip") session.skippedCount++;
+  if (parsed.kind === "found") {
+    session.infectedCount++;
+    if (session.findings.length < FINDINGS_MAX) {
+      session.findings.push(`${parsed.filePath}: ${parsed.detail}`);
     }
   }
+  const now = Date.now();
+  if (parsed.kind === "found" || now - session.lastSsePush >= STATE_PUSH_INTERVAL_MS) {
+    session.lastSsePush = now;
+    pushScanState(session);
+  }
+}
+
+/**
+ * Feed one output stream to the session line by line. stdout and stderr each
+ * need their own buffer, or a half-written line of one is glued to the other.
+ */
+function followScanOutput(session, stream) {
+  let pending = "";
+  stream.setEncoding("utf8");
+  stream.on("data", (chunk) => {
+    session.output = (session.output + chunk).slice(-OUTPUT_TAIL_CHARS);
+    const lines = (pending + chunk).split(/\r?\n/);
+    pending = lines.pop();
+    for (const line of lines) handleScanLine(session, line);
+  });
+  stream.on("end", () => handleScanLine(session, pending));
 }
 
 async function finishScanSession(session) {
@@ -172,26 +164,56 @@ async function finishScanSession(session) {
     exitSignal: session.exitSignal,
     filesScanned: session.filesScanned,
     infectedCount: session.infectedCount,
+    quarantinedCount: session.quarantinedCount,
+    skippedCount: session.skippedCount,
     infected: !!session.infected,
     spawnError: session.spawnError || null,
     findings: session.findings.slice(0, 200),
-    logTail: tailString(session.stdout + session.stderr, 12_000),
+    logTail: tailString(session.output, OUTPUT_TAIL_CHARS),
   };
   try {
     await appendHistoryEntry(entry);
   } catch (e) {
     console.error("scan history write failed", e);
   }
-  broadcastScan(session, {
-    type: "done",
+  // Kept for clients that connect, or reconnect, after the scan has ended.
+  session.result = {
     ...buildScanStatePayload(session),
+    type: "done",
     exitCode: session.exitCode,
     exitSignal: session.exitSignal,
     spawnError: session.spawnError,
     findings: session.findings,
-  });
+  };
+  broadcastScan(session, session.result);
+  for (const client of session.sseClients) client.end();
+  session.sseClients.clear();
   const t = setTimeout(() => scanSessions.delete(session.id), 120_000);
   t.unref?.();
+}
+
+/** Turn how clamscan ended into the session's final status. */
+async function concludeScan(session) {
+  session.infected = session.infectedCount > 0;
+  if (session.cancelRequested || session.exitSignal === "SIGTERM") {
+    session.status = "cancelled";
+    return;
+  }
+  // Exit 2 means "some errors occurred", which a single unreadable file is
+  // enough to cause. It is only a failure when nothing could be scanned.
+  const scannedWithErrors = session.exitCode === 2 && session.filesScanned > session.skippedCount;
+  if (session.exitCode === 0 || session.exitCode === 1 || scannedWithErrors) {
+    session.status = "completed";
+    return;
+  }
+  session.status = "error";
+  if (session.spawnError?.includes("ENOENT")) {
+    session.spawnError = "clamscan binary not found. Is ClamAV installed?";
+  } else if ((await definitionsStatus()).installed === false) {
+    session.spawnError = "No virus definitions are installed. Download them from the Status page.";
+  } else {
+    session.spawnError ??= `clamscan exited with code ${session.exitCode}. ${session.lastError ?? ""}`.trim();
+  }
 }
 
 async function runScanSession(scanId) {
@@ -202,15 +224,12 @@ async function runScanSession(scanId) {
   pushScanState(session);
 
   try {
-    let totalAll = 0;
-    let partialAny = false;
-    for (const t of session.targets) {
-      const { total, partial } = await countScanTargets(t);
-      totalAll += total;
-      if (partial) partialAny = true;
-    }
-    session.totalFiles = totalAll;
-    session.countPartial = partialAny;
+    const { total, partial } = await countScanTargets(
+      session.targets,
+      () => session.cancelRequested,
+    );
+    session.totalFiles = total;
+    session.countPartial = partial;
     pushScanState(session);
   } catch {
     session.totalFiles = null;
@@ -228,23 +247,11 @@ async function runScanSession(scanId) {
   session.status = "running";
   pushScanState(session);
 
-  const scanArgs = buildClamscanArgs(session.targets);
-  const child = spawn(CLAMSCAN_BIN, scanArgs, {
-    cwd: SAFE_CWD,
-    env: { ...process.env },
-  });
+  await fs.mkdir(QUARANTINE_DIR, { recursive: true });
+  const child = spawnTracked(clamscanBin(), buildClamscanArgs(session.targets));
   session.child = child;
-
-  child.stdout?.on("data", (d) => {
-    const s = d.toString();
-    session.stdout += s;
-    feedScanChunk(session, s);
-  });
-  child.stderr?.on("data", (d) => {
-    const s = d.toString();
-    session.stderr += s;
-    feedScanChunk(session, s);
-  });
+  followScanOutput(session, child.stdout);
+  followScanOutput(session, child.stderr);
 
   await new Promise((resolve) => {
     child.on("error", (e) => {
@@ -259,31 +266,7 @@ async function runScanSession(scanId) {
   });
 
   session.child = null;
-  if (session.lineBuf.trim()) {
-    feedScanChunk(session, "\n");
-  }
-
-  if (session.cancelRequested || session.exitSignal === "SIGTERM") {
-    session.status = "cancelled";
-  } else if (session.spawnError) {
-    session.status = "error";
-    if (session.spawnError.includes("ENOENT")) {
-      session.spawnError = "clamscan binary not found. Is ClamAV installed?";
-    }
-  } else if (session.exitCode === 0 || session.exitCode === 1) {
-    session.status = "completed";
-    session.infected = session.exitCode === 1;
-  } else if (session.exitCode === 2) {
-    session.status = "error";
-    if (!session.spawnError) {
-      session.spawnError = `Scanner error (exit 2). ${(session.stderr || "").slice(0, 300)}`;
-    }
-  } else {
-    session.status = "error";
-    if (!session.spawnError) {
-      session.spawnError = `clamscan exited with code ${session.exitCode}. ${(session.stderr || "").slice(0, 300)}`;
-    }
-  }
+  await concludeScan(session);
 
   pushScanState(session);
   await finishScanSession(session);
@@ -299,6 +282,10 @@ router.get("/api/scan/stream", (req, res) => {
   res.setHeader("Cache-Control", "no-cache, no-transform");
   res.setHeader("Connection", "keep-alive");
   if (typeof res.flushHeaders === "function") res.flushHeaders();
+  if (session.result) {
+    sseWrite(res, session.result);
+    return res.end();
+  }
   session.sseClients.add(res);
   sseWrite(res, buildScanStatePayload(session));
   const keepalive = setInterval(() => {
@@ -308,7 +295,7 @@ router.get("/api/scan/stream", (req, res) => {
       clearInterval(keepalive);
     }
   }, 25_000);
-  req.on("close", () => {
+  res.on("close", () => {
     clearInterval(keepalive);
     session.sseClients.delete(res);
   });
@@ -342,16 +329,18 @@ router.post("/api/scan/start", async (req, res) => {
     countPartial: false,
     filesScanned: 0,
     infectedCount: 0,
+    quarantinedCount: 0,
+    skippedCount: 0,
     currentFile: "",
     sseClients: new Set(),
-    stdout: "",
-    stderr: "",
-    lineBuf: "",
+    output: "",
     findings: [],
     scanLines: [],
     startedAt: Date.now(),
     cancelRequested: false,
+    lastError: null,
     spawnError: null,
+    result: null,
     exitCode: null,
     exitSignal: null,
     infected: false,
@@ -402,46 +391,5 @@ router.get("/api/scan/history", async (_req, res) => {
     res.json({ items });
   } catch (e) {
     res.status(500).json({ error: String(e.message || e) });
-  }
-});
-
-router.post("/api/scan", async (req, res) => {
-  const { target, mode } = resolveScanRequest(req.body || {});
-  if (!target) {
-    return res.status(400).json({
-      error:
-        "Invalid path. Quick scan uses your scan folder. Custom: use a subpath there, or an absolute path under your home directory or scan folder.",
-    });
-  }
-  try {
-    await fs.access(target);
-  } catch {
-    return res.status(404).json({ error: "Path not found" });
-  }
-  try {
-    const scanArgs = await buildClamdscanScanArgs(target);
-    const { stdout, stderr, code } = await runCmd(CLAMDSCAN_BIN, scanArgs, {
-      timeout: 3_600_000,
-    });
-    res.json({
-      ok: code === 0 || code === 1,
-      code,
-      stdout,
-      stderr,
-      infected: code === 1,
-      mode,
-      target,
-    });
-  } catch (e) {
-    const msg = String(e.message || e);
-    const isEnoent = msg.includes("ENOENT") || msg.includes("not found");
-    res.status(isEnoent ? 502 : 500).json({
-      ok: false,
-      error: isEnoent
-        ? "clamdscan binary not found. Make sure ClamAV is installed."
-        : `Scan failed: ${msg}`,
-      mode,
-      target,
-    });
   }
 });
