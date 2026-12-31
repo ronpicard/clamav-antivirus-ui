@@ -12,8 +12,8 @@ How to build **ClamAV Control** installers for **macOS, Windows, and Linux**, an
 
 ### All hosts
 
-- **Rust stable (1.77+)** via [rustup](https://rustup.rs/).
-- **Node.js 20+** with `npm`.
+- **Rust stable (1.88+)** via [rustup](https://rustup.rs/).
+- **Node.js 22+** with `npm`.
 - **GNU Make** (preinstalled on macOS / Linux; on Windows use **Git Bash**, **WSL**, or `choco install make`).
 - **Git**.
 
@@ -220,9 +220,9 @@ The packaged app currently still spawns a **Node helper** (the original Express 
 1. ~~Stand up a **Rust HTTP server** (**axum**) inside the Tauri shell.~~ Done (v2.0.0).
 2. ~~Add a **reverse proxy** so the Rust server forwards unmigrated routes to the Node helper.~~ Done (v2.0.0).
 3. Migrate endpoints feature-by-feature — strangler pattern. In progress: read-only DNS presets, scan history, quarantine list, and config GET are native; see `REQUIREMENTS.md` § Planned for the phase plan.
-4. Once all endpoints are native, delete the Node spawn, server tree, and the `nodejs` `.deb` dependency.
+4. Once all endpoints are native, delete the Node spawn, the server tree and the bundled Node.js sidecar.
 
-Until that work lands, **`Node 20+` on PATH is a runtime requirement** for end users — see `REQUIREMENTS.md` and the README's **Requirements** section.
+Until that work lands, the app ships its own Node.js runtime as a Tauri sidecar, so users do not have to install one.
 
 ---
 
@@ -235,5 +235,5 @@ Until that work lands, **`Node 20+` on PATH is a runtime requirement** for end u
 | Linux build fails with `No package 'webkit2gtk-4.1' found` | Install the dev headers from [§ 1 — Linux](#linux-debian--ubuntu-2204) or use Ubuntu 22.04+. |
 | Windows build fails with `link.exe not found` | Install the **MSVC** workload (`cl.exe`/`link.exe`) from MS Build Tools. |
 | macOS dev build fails with `xcrun: error: invalid active developer path` | `sudo xcode-select --install`. |
-| App launches but window is blank | Check `~/Library/Application Support/dev.clamav.gui/server.log` (or `%APPDATA%\dev.clamav.gui\server.log` / `~/.config/dev.clamav.gui/server.log`). Most likely Node is not on PATH. |
+| App launches but window is blank | Check `~/Library/Application Support/dev.clamav.gui/server.log` (or `%LOCALAPPDATA%\dev.clamav.gui\server.log` / `~/.local/share/dev.clamav.gui/server.log`). |
 | `make: command not found` on Windows | Open **Git Bash** or install Make: `choco install make`. |
