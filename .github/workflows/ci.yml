@@ -67,6 +67,9 @@ jobs:
       - name: node --test (build scripts)
         run: npm run test:scripts
 
+      - name: node --test (client logic)
+        run: npm run test:client
+
       - name: node --test (Node helper)
         run: npm run test:server
 

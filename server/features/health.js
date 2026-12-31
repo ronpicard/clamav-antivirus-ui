@@ -1,6 +1,8 @@
+import os from "node:os";
 import { runCmd, wasStarted } from "../shared/exec.js";
 import {
   clamdscanBin,
+  clamscanBin,
   CLAMD_CONF,
   freshclamBin,
   FRESHCLAM_CONF,
@@ -26,10 +28,17 @@ router.get("/api/ready", (_req, res) => {
   res.json({ ok: true });
 });
 
+/** `ClamAV 1.4.2/27500/Tue Dec 30 …` → engine and signature versions. */
+export function parseVersion(output) {
+  const [, engine = null, signatures = null] = output.match(/ClamAV ([\w.-]+)(?:\/(\d+))?/) ?? [];
+  return { engine, signatures };
+}
+
 router.get("/api/health", async (_req, res) => {
-  const [clamd, fresh, pingResult, firewall, clamdService, clamdConn, dns, definitions] = await Promise.all([
+  const [clamd, fresh, scanner, pingResult, firewall, clamdService, clamdConn, dns, definitions] = await Promise.all([
     runCmd(clamdscanBin(), ["--version"]),
     runCmd(freshclamBin(), ["--version"]),
+    runCmd(clamscanBin(), ["--version"]),
     tryClamdPing(),
     getFirewallStatus(),
     getClamdServiceState(),
@@ -38,6 +47,8 @@ router.get("/api/health", async (_req, res) => {
     definitionsStatus(),
   ]);
   const daemonResponding = pingResult.ok;
+  // Unlike the other two, clamscan can tell its version before a config file exists.
+  const version = parseVersion(scanner.stdout);
   res.json({
     ok: true,
     clamav: {
@@ -45,6 +56,8 @@ router.get("/api/health", async (_req, res) => {
       freshclamInstalled: wasStarted(fresh),
       definitionsInstalled: definitions.installed,
       definitionsUpdatedAt: definitions.updatedAt,
+      version: version.engine,
+      signatureVersion: version.signatures,
       daemonResponding,
       pingMethod: pingResult.method || null,
       pingError: daemonResponding ? null : pingResult.detail || null,
@@ -57,6 +70,7 @@ router.get("/api/health", async (_req, res) => {
     },
     realtimeMonitor: rtSnapshot(),
     paths: {
+      home: os.homedir(),
       clamdConf: CLAMD_CONF,
       freshclamConf: FRESHCLAM_CONF,
       scanRoot: SCAN_ROOT,

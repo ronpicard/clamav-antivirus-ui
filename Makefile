@@ -71,9 +71,10 @@ lint: ## Type check + client build + cargo clippy (warnings as errors).
 	$(NPM) run build:client
 	cd $(TAURI_DIR) && $(CARGO) clippy --locked --all-targets -- -D warnings
 
-test: ## Script, Node helper and Rust tests. Needs staged resources (`make stage`).
+test: ## Script, client, Node helper and Rust tests. Needs staged resources (`make stage`).
 	$(NPM) run fetch-node-sidecar
 	$(NPM) run test:scripts
+	$(NPM) run test:client
 	$(NPM) run test:server
 	cd $(TAURI_DIR) && $(CARGO) test --locked
 

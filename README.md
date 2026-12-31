@@ -6,7 +6,7 @@
 
 **ClamAV** is a free, open-source antivirus toolkit maintained under **[Cisco Talos / ClamAV](https://www.clamav.net/)**. It detects malware using regularly updated **signature databases**, and is widely used on servers and desktops (Linux, macOS, Windows). Typical components include **`freshclam`** (download signature updates), **`clamd`** (a background scanning daemon), and **`clamdscan`** / **`clamscan`** (run scans from the command line). You install that engine yourself (Homebrew, your Linux package manager, or the Windows installer from [clamav.net](https://www.clamav.net/)); **ClamAV Control** does not ship or embed the antivirus engine and only talks to the ClamAV tools already on your system. Licensing and trademarks for ClamAV itself are separate from this project (see the **License** section at the end of this file).
 
-See **Features** below for the full list of what the panel can do (status, scans, quarantine, config, schedules, DNS, settings, and more).
+See **Features** below for what the app can do.
 
 ## How it is built
 
@@ -22,18 +22,16 @@ The Tauri shell launches the Node helper on a **bundled Node.js runtime**, shipp
 
 ## Features
 
-| Area | What it does |
-|------|----------------|
-| **Status** | Definitions, scanner, daemon, firewall, real-time monitor, and DNS status; enable/disable real-time monitoring; definitions update; firewall and service actions where applicable. |
-| **Real-time** | Full controls for folder monitoring (same engine as the Status shortcut). |
-| **Scan** | Standard / full / custom scans with streaming log, progress, and time estimates. |
-| **Quarantine** | Review, restore, or delete quarantined files. |
-| **Schedules** | Cron presets and raw crontab (macOS / Linux). |
-| **Engine config** | Guided or raw editing of ClamAV config files. |
-| **DNS** | Presets (e.g. OpenDNS, Google, Cloudflare), DHCP / automatic, or custom servers on supported platforms. |
-| **Settings** | Refresh behavior, optional auto-start for real-time monitoring and the ClamAV daemon, optional default cron jobs on app open. |
-| **Help** | In-app help and tab overview. |
-| **Setup** | Guided ClamAV install via Homebrew on macOS; manual steps for other OSes. |
+![The Overview page](docs/screenshots/overview.png)
+
+| Page | What it does |
+|------|--------------|
+| **Overview** | Says whether the computer is protected and offers the fix when it isn't. Switches for real-time protection and the firewall, definition updates, and 30 days of scans. |
+| **Scan** | Quick and full scans, or any files and folders you pick, with live progress and time left. History of past scans. |
+| **Real-time** | Checks new and changed files in the folders you choose, right after they arrive, while the app is open. |
+| **Quarantine** | Shows each file's threat name, origin and checksum. Delete files, put them back where they were, or restore and trust a false alarm. |
+| **Schedule** | Automatic scans and definition updates, without cron syntax. Pause, move or remove them (macOS / Linux). |
+| **Settings** | Theme and startup options, trusted files, guided ClamAV setup (automatic with Homebrew on macOS, step by step elsewhere), config files as a form or as text, firewall and DNS, and help. |
 
 ## Requirements
 
@@ -60,7 +58,7 @@ make install         # one-time: install root + client + server deps
 make dev             # run the Tauri desktop app in dev mode
 make build           # build a release bundle for THIS OS
 make check           # cargo check + client build (CI-style smoke)
-make test            # script, Node helper and Rust tests
+make test            # script, client, Node helper and Rust tests
 make lint            # type check + client build + `cargo clippy -D warnings`
 make icons           # regenerate `build/`, `client/public/`, and `src-tauri/icons/`
 make bump-version VERSION=1.1.0   # update version in all 5 places
@@ -114,16 +112,17 @@ Open **http://127.0.0.1:3000** (default port; set **`PORT`** if needed). The ser
 
 ```bash
 make stage    # one-time per checkout: stage resources so the Tauri build script is satisfied
-make test     # script, Node helper and Rust tests
+make test     # script, client, Node helper and Rust tests
 ```
 
-`make test` runs three suites:
+`make test` runs four suites:
 
 - **Node script tests** — `node --test "scripts/*.test.mjs"` (built-in Node test runner, no extra dependencies) covers the version-bump and resource-staging helpers, including a regression test for the v2.0.0 symlink-staging bug.
-- **Node helper tests** — `node --test "server/**/*.test.js"` covers parsing, crontab editing, file moves and config handling, and starts the real helper in a throwaway home folder with a stand-in `crontab`. They need neither ClamAV nor your real crontab.
+- **Client tests** — `node --test "client/src/**/*.test.ts"` covers schedules, dates, paths and the rules behind the Overview verdict.
+- **Node helper tests** — `node --test "server/**/*.test.js"` covers parsing, crontab editing, file moves and config handling, and starts the real helper in a throwaway home folder with a stand-in `crontab` and `clamscan`. They need neither ClamAV nor your real crontab.
 - **Rust tests** — `cargo test --locked` in `src-tauri/` runs the colocated unit tests (`#[cfg(test)]` modules next to each `features/` module: DNS presets, config, scan history, quarantine, error mapping, exec, paths) plus the integration test `src-tauri/tests/api_strangler.rs`, which boots the axum router and exercises every natively ported route.
 
-The integration test's proxy fall-through assertions only run when **`CLAMAV_GUI_NODE_PORT`** points at a running Node helper (see the comment at the top of [api_strangler.rs](src-tauri/tests/api_strangler.rs)); without it those assertions are skipped, which keeps `cargo test` deterministic in CI. CI runs all three suites on Linux, macOS, and Windows for every push and PR.
+The integration test's proxy fall-through assertions only run when **`CLAMAV_GUI_NODE_PORT`** points at a running Node helper (see the comment at the top of [api_strangler.rs](src-tauri/tests/api_strangler.rs)); without it those assertions are skipped, which keeps `cargo test` deterministic in CI. CI runs all four suites on Linux, macOS, and Windows for every push and PR.
 
 ## Build installers
 
@@ -136,7 +135,7 @@ Outputs land under **`src-tauri/target/release/bundle/`**: `.dmg` / `.app` on ma
 
 ### Continuous builds on GitHub
 
-- **`.github/workflows/ci.yml`** runs clippy, the script, Node helper and Rust tests, and a Tauri build on **Linux, macOS, and Windows** for every push and PR.
+- **`.github/workflows/ci.yml`** runs clippy, the script, client, Node helper and Rust tests, and a Tauri build on **Linux, macOS, and Windows** for every push and PR.
 - **`.github/workflows/release.yml`** runs the same matrix on a tag push (e.g. **`v1.0.0`**) and uploads all three platforms to a **[GitHub Release](https://github.com/ronpicard/clamav-antivirus-ui/releases)** via `tauri-apps/tauri-action`.
 
 **Unsigned builds:** On **macOS**, use **Right-click → Open** the first time. On **Windows**, SmartScreen may show "Windows protected your PC" for an unknown publisher — use **More info → Run anyway** if you trust the build. Code signing is not configured in this repo.
@@ -151,7 +150,8 @@ make icons    # regenerates everything end-to-end
 
 ## Where files go
 
-- **Scan folder:** `Documents/ClamAV-Scan` (created automatically).
+- **Scan folder:** `Documents/ClamAV-Scan` (created automatically). Holds logs, scan history, app settings and quarantine records.
+- **Quarantine:** `Documents/ClamAV-Quarantine`.
 - **Config paths:** Detected for typical Homebrew (Apple Silicon / Intel), Linux `/etc/clamav`, and Windows under Program Files when applicable.
 - **Cron:** Supported on **Linux and macOS** only. On **Windows**, use Task Scheduler.
 

@@ -42,7 +42,7 @@ export const CLAMD_GUIDE_FIELDS: GuideField[] = [
   {
     key: "TCPAddr",
     label: "TCP bind address",
-    hint: "Address for TCP socket — 127.0.0.1 limits to local connections.",
+    hint: "Address for the TCP port. 127.0.0.1 only allows local connections.",
     options: ["127.0.0.1", "0.0.0.0", "localhost"],
   },
   {

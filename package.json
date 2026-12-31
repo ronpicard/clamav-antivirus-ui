@@ -6,6 +6,7 @@
   "author": "Ron Picard",
   "description": "Desktop UI for ClamAV configuration (Tauri + Rust)",
   "scripts": {
+    "test:client": "node --experimental-strip-types --test \"client/src/**/*.test.ts\"",
     "test:server": "node --test \"server/**/*.test.js\"",
     "test:scripts": "node --test \"scripts/*.test.mjs\"",
     "render-icon": "node scripts/render-app-icon.mjs",

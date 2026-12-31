@@ -1,0 +1,192 @@
+/* Self-hosted DM Sans (variable weight): no network dependency at runtime. */
+@font-face {
+  font-family: "DM Sans";
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("/fonts/dm-sans-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "DM Sans";
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("/fonts/dm-sans-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329,
+    U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+:root {
+  color-scheme: light;
+  --ground: #edf1ef;
+  --surface: #ffffff;
+  --sunken: #f5f8f6;
+  --hover: #e3e9e6;
+  --line: #d7dfdb;
+  --control: #8a9992;
+  --ink: #13211b;
+  --muted: #566760;
+  --accent: #0b6b4c;
+  --accent-hover: #09583f;
+  --on-accent: #ffffff;
+  --ok: #0b6b4c;
+  --ok-soft: #dcefe6;
+  --warn: #8a5200;
+  --warn-soft: #fcecc9;
+  --danger: #b1281f;
+  --danger-soft: #fbe3e0;
+  --shadow: 0 12px 32px rgba(19, 33, 27, 0.18);
+  --band-ok: #0b5c42;
+  --band-warn: #f3bd55;
+  --band-danger: #a3271f;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ground: #0f1613;
+  --surface: #18211d;
+  --sunken: #121a16;
+  --hover: #222d28;
+  --line: #2b3832;
+  --control: #6d7f77;
+  --ink: #e5ede9;
+  --muted: #9aaba3;
+  --accent: #55cfa0;
+  --accent-hover: #72dbb3;
+  --on-accent: #06251a;
+  --ok: #55cfa0;
+  --ok-soft: #173a2d;
+  --warn: #f0b850;
+  --warn-soft: #3b2d10;
+  --danger: #ff8f84;
+  --danger-soft: #44201c;
+  --shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  --band-ok: #0d5a42;
+  --band-warn: #dfa63c;
+  --band-danger: #96271f;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font: 14px/1.5 "DM Sans", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: default;
+}
+
+h1,
+h2,
+p,
+ul,
+ol,
+dl,
+dd {
+  margin: 0;
+  padding: 0;
+}
+
+ul,
+ol {
+  list-style: none;
+}
+
+h1 {
+  font-size: 26px;
+  font-weight: 650;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+h2 {
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+strong {
+  font-weight: 600;
+}
+
+code,
+.mono {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+time {
+  font-variant-numeric: tabular-nums;
+}
+
+a,
+.link {
+  color: var(--accent);
+  text-underline-offset: 3px;
+}
+
+.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  text-decoration: underline;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.text-danger {
+  color: var(--danger);
+}
+
+.path {
+  overflow-wrap: anywhere;
+}
+
+.pad {
+  padding: 16px;
+}
+
+.prose {
+  max-width: 68ch;
+}
+
+.prose p + p {
+  margin-top: 10px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1.5s !important;
+    transition: none !important;
+  }
+}
