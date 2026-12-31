@@ -8,6 +8,8 @@ project follows semantic versioning.
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-31
+
 ### New interface
 - Rewritten from scratch, with six pages (Overview, Scan, Real-time,
   Quarantine, Schedule, Settings) instead of ten tabs, light and dark themes,
@@ -39,7 +41,7 @@ project follows semantic versioning.
 - The ClamAV version is shown before a config file exists.
 
 ### Added
-- The Status page says when no virus definitions are installed, offers to
+- The Overview says when no virus definitions are installed, offers to
   download them, and shows when they were last updated. Previously a fresh
   ClamAV install showed "You're protected" while every scan failed.
 - Scan results show how many threats were really quarantined and how many
@@ -56,7 +58,7 @@ project follows semantic versioning.
   launch. A failure used to ask for the administrator password again on every
   status refresh, and turning real-time protection off could turn it back on.
 - Cron presets use absolute paths, because cron's `PATH` does not include
-  Homebrew. "Ensure default jobs" repairs presets added by older versions.
+  Homebrew. Adding the recommended schedules repairs presets added by older versions.
 - The bundled Node.js is 22.24.0 (was 22.12.0). Building needs Rust 1.88+,
   which the locked dependencies already required, and Node.js 22+.
 

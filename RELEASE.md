@@ -181,16 +181,16 @@ Before tagging:
 - [ ] `make test` passes.
 - [ ] CI on `main` is green.
 - [ ] `CHANGELOG.md` has a populated section for the new version.
-- [ ] `make bump-version VERSION=<ver>` ran cleanly and the version badge in the running app shows the new value.
+- [ ] `make bump-version VERSION=<ver>` ran cleanly and Settings → Help in the running app shows the new value.
 - [ ] If the icon changed: `make icons`, then rebuild.
 
 After CI publishes:
 
 - [ ] Download each platform's bundle, install/launch, and verify:
-  - Version badge top-left shows the new version.
-  - Dashboard reaches all-green (with ClamAV installed).
+  - Settings → Help shows the new version.
+  - Overview says the computer is protected (with ClamAV installed).
   - Real-time toggle works.
-  - DNS panel renders without errors.
+  - Settings → Network renders without errors.
 
 ---
 
