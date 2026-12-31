@@ -35,7 +35,9 @@ const STAGE_ROOT = path.join(root, "src-tauri", "resources");
 const SERVER_DEST = path.join(STAGE_ROOT, "server");
 const CLIENT_DIST_DEST = path.join(STAGE_ROOT, "client", "dist");
 
-export const SERVER_FILTER = (src) => !src.split(path.sep).includes(".git");
+/** Leaves out git metadata and the helper's own tests. */
+export const SERVER_FILTER = (src) =>
+  !src.split(path.sep).includes(".git") && !src.endsWith(".test.js");
 
 export function rmrf(p) {
   if (!fs.existsSync(p)) return;

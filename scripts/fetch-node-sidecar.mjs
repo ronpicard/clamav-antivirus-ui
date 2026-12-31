@@ -24,7 +24,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const NODE_VERSION = "22.12.0";
+export const NODE_VERSION = "22.24.0";
 const DIST_BASE = `https://nodejs.org/dist/v${NODE_VERSION}`;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));

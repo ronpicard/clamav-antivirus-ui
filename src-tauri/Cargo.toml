@@ -5,7 +5,7 @@ description = "Control panel for ClamAV (Tauri shell)"
 authors = ["Ron Picard"]
 license = "MIT"
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.88"
 
 [lib]
 name = "clamav_control_lib"
@@ -26,8 +26,7 @@ url = "2"
 
 # axum: in-process HTTP server replacing the Node Express helper.
 axum = { version = "0.8", features = ["macros"] }
-tower = "0.5"
-tower-http = { version = "0.6", features = ["fs", "cors", "trace"] }
+tower-http = { version = "0.6", features = ["fs"] }
 http = "1"
 http-body-util = "0.1"
 bytes = "1"
@@ -38,14 +37,11 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 futures-util = "0.3"
 
 # Misc helpers used by ported handlers.
-regex = "1"
-once_cell = "1"
 anyhow = "1"
 thiserror = "2"
-which = "7"
-dirs = "5"
 
 [dev-dependencies]
+dirs = "5"
 tempfile = "3"
 
 [features]

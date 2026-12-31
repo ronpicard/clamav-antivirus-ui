@@ -36,6 +36,8 @@ jobs:
             fakeroot
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -58,12 +60,15 @@ jobs:
       - name: Stage Tauri bundle inputs
         run: npm run stage-tauri-bundle
 
-      - name: cargo check (Tauri shell)
+      - name: cargo clippy (Tauri shell)
         working-directory: src-tauri
-        run: cargo check --locked
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: node --test (build scripts)
         run: npm run test:scripts
+
+      - name: node --test (Node helper)
+        run: npm run test:server
 
       - name: cargo test (unit + axum router + strangler proxy)
         working-directory: src-tauri

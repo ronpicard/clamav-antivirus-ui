@@ -6,6 +6,7 @@
   "author": "Ron Picard",
   "description": "Desktop UI for ClamAV configuration (Tauri + Rust)",
   "scripts": {
+    "test:server": "node --test \"server/**/*.test.js\"",
     "test:scripts": "node --test \"scripts/*.test.mjs\"",
     "render-icon": "node scripts/render-app-icon.mjs",
     "bump-version": "node scripts/bump-version.mjs",
@@ -20,6 +21,6 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",
-    "sharp": "^0.34.5"
+    "sharp": "^0.35.6"
   }
 }

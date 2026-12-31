@@ -58,7 +58,7 @@ build: ## Build a release bundle for the host OS.
 	$(NPM) run tauri:build
 
 build-debug: ## Build a debug bundle (faster, larger; for local smoke tests).
-	cd $(TAURI_DIR) && $(CARGO) tauri build --debug || $(NPM) exec -- tauri build --debug
+	$(NPM) run tauri -- build --debug
 
 # ---- Verification ----------------------------------------------------------
 check: ## cargo check (Tauri shell) + client production build.
@@ -66,14 +66,15 @@ check: ## cargo check (Tauri shell) + client production build.
 	cd $(TAURI_DIR) && $(CARGO) check --locked
 	$(NPM) run build:client
 
-lint: ## TypeScript build + cargo clippy (warnings as errors).
+lint: ## Type check + client build + cargo clippy (warnings as errors).
 	$(NPM) run fetch-node-sidecar
 	$(NPM) run build:client
 	cd $(TAURI_DIR) && $(CARGO) clippy --locked --all-targets -- -D warnings
 
-test: ## Node script tests + all Rust tests (unit + integration). Needs staged resources (`make stage`).
+test: ## Script, Node helper and Rust tests. Needs staged resources (`make stage`).
 	$(NPM) run fetch-node-sidecar
 	$(NPM) run test:scripts
+	$(NPM) run test:server
 	cd $(TAURI_DIR) && $(CARGO) test --locked
 
 # ---- Icons -----------------------------------------------------------------
