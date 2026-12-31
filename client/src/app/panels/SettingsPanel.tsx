@@ -27,7 +27,7 @@ export function SettingsPanel({
   return (
     <div className="card fade-in">
       <p className="hint card-intro">
-        Application preferences. ClamAV engine files are edited under the <strong>Config</strong> tab.
+        Application preferences. ClamAV engine files are edited under the <strong>Engine config</strong> tab.
       </p>
 
       <div className="settings-block">
@@ -39,7 +39,7 @@ export function SettingsPanel({
             "Loading…"
           ) : health ? (
             <>
-              OK · definitions {health.clamav?.freshclamInstalled ? "ready" : "missing"} · daemon{" "}
+              OK · definitions {health.clamav?.definitionsInstalled ? "ready" : "missing"} · daemon{" "}
               {health.clamav?.daemonResponding ? "online" : "offline"}
             </>
           ) : (
@@ -57,15 +57,7 @@ export function SettingsPanel({
           <input
             type="checkbox"
             checked={autoStartRealtime}
-            onChange={(e) => {
-              const v = e.target.checked;
-              onAutoStartRealtimeChange(v);
-              try {
-                localStorage.setItem("clamav-autort-realtime", v ? "1" : "0");
-              } catch {
-                /* ignore */
-              }
-            }}
+            onChange={(e) => onAutoStartRealtimeChange(e.target.checked)}
           />
           <span>Start monitoring automatically when this app opens</span>
         </label>
@@ -77,15 +69,7 @@ export function SettingsPanel({
           <input
             type="checkbox"
             checked={autoStartDaemon}
-            onChange={(e) => {
-              const v = e.target.checked;
-              onAutoStartDaemonChange(v);
-              try {
-                localStorage.setItem("clamav-autostart-daemon", v ? "1" : "0");
-              } catch {
-                /* ignore */
-              }
-            }}
+            onChange={(e) => onAutoStartDaemonChange(e.target.checked)}
           />
           <span>
             When this app opens, try to start the ClamAV scanner engine if it is not running (same as the Scanner
@@ -104,15 +88,7 @@ export function SettingsPanel({
           <input
             type="checkbox"
             checked={autoEnsureCronDefaults}
-            onChange={(e) => {
-              const v = e.target.checked;
-              onAutoEnsureCronDefaultsChange(v);
-              try {
-                localStorage.setItem("clamav-autostart-cron", v ? "1" : "0");
-              } catch {
-                /* ignore */
-              }
-            }}
+            onChange={(e) => onAutoEnsureCronDefaultsChange(e.target.checked)}
           />
           <span>
             When this app opens, ensure the default cron jobs exist (nightly <code>freshclam</code> + weekly{" "}

@@ -10,7 +10,7 @@ export function InstructionsPanel() {
         <summary>Getting started</summary>
         <div className="help-body">
           <ol className="instructions-steps">
-            <li><strong>Install ClamAV</strong> — use the Auto-install tab (macOS / Homebrew) or your OS package manager.</li>
+            <li><strong>Install ClamAV</strong> — use the Setup tab (macOS / Homebrew) or your OS package manager.</li>
             <li><strong>Check the Status page</strong> — the shield should say “You're protected”.</li>
             <li><strong>Update definitions</strong> — click “Update definitions” to fetch the latest signatures.</li>
             <li><strong>Run a scan</strong> — go to Scan, pick Standard / Full / Custom, and start.</li>
@@ -24,11 +24,11 @@ export function InstructionsPanel() {
           <div className="instructions-os">
             <section>
               <h3>macOS</h3>
-              <p>Use the <strong>Auto-install</strong> tab or manually: <code>brew install clamav</code> then <code>brew services start clamav</code>.</p>
+              <p>Use the <strong>Setup</strong> tab or manually: <code>brew install clamav</code> then <code>brew services start clamav</code>.</p>
             </section>
             <section>
               <h3>Windows</h3>
-              <p>Download the installer from <a href="https://www.clamav.net/downloads" target="_blank" rel="noreferrer">clamav.net</a>. Use the Dashboard to start the daemon.</p>
+              <p>Download the installer from <a href="https://www.clamav.net/downloads" target="_blank" rel="noreferrer">clamav.net</a>. Use the Status page to start the daemon.</p>
             </section>
             <section>
               <h3>Linux</h3>
@@ -49,7 +49,7 @@ export function InstructionsPanel() {
             <dt>Schedules</dt><dd>Cron jobs for automatic updates and scans (macOS/Linux).</dd>
             <dt>Engine config</dt><dd>Edit ClamAV config files in Guided or Raw mode.</dd>
             <dt>DNS</dt><dd>Optional resolver presets (OpenDNS, Google, Cloudflare, DHCP, custom) for the active network.</dd>
-            <dt>Settings</dt><dd>Refresh status, auto-start real-time monitoring, optional daemon/cron setup on app open, open-at-login (desktop).</dd>
+            <dt>Settings</dt><dd>Refresh status, auto-start real-time monitoring, and optional daemon/cron setup when the app opens.</dd>
           </dl>
         </div>
       </details>
