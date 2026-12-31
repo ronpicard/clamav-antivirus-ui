@@ -7,8 +7,8 @@
 //!    Axum serves native handlers for ported routes, proxies the rest to
 //!    the Node helper, and serves the React static bundle for everything
 //!    that is not /api/*.
-//! 3. Wait until axum answers `/api/health` (the Node helper handles
-//!    `/api/health` until that route is ported).
+//! 3. Wait until axum answers `/api/ready`, which is proxied, so both the
+//!    axum server and the Node helper are up.
 //! 4. Open a Tauri webview pointed at `http://127.0.0.1:<port>/`.
 //!
 //! The strangler proxy + Node spawn disappear once the last endpoint is
@@ -93,8 +93,7 @@ pub fn run() {
                     }
                 });
 
-                // 3. Wait until something on the public port answers /api/health
-                // (today: proxied to Node; tomorrow: native).
+                // 3. Wait until both servers are up.
                 if let Err(e) = features::server::await_health(port).await {
                     log::error!("server never became healthy: {e}");
                     let _ = features::ui::show_fatal(

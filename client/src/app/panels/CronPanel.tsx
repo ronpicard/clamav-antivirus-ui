@@ -1,56 +1,22 @@
 import { useCallback, useEffect, useState } from "react";
 import { CalendarClock, Plus, RefreshCw } from "lucide-react";
-import { api } from "../api";
+import { api, errorText, requestJson } from "../api";
 import { EmptyState } from "../components";
-import type { CronJob, Health } from "../types";
-
-function shQuote(p: string) {
-  return JSON.stringify(p);
-}
-
-function buildPresets(scanRoot: string) {
-  const root = scanRoot || "";
-  const base = root ? root.replace(/[/\\]+$/, "") : "";
-  const freshLog = base ? `${base}/freshclam-cron.log` : "/path/to/your/scan/folder/freshclam-cron.log";
-  const scanLog = base ? `${base}/scheduled-scan.log` : "/path/to/your/scan/folder/scheduled-scan.log";
-  return [
-    {
-      title: "Nightly definition update",
-      desc: "Every day at 2:15 AM",
-      schedule: "15 2 * * *",
-      command: `freshclam --foreground --stdout >> ${shQuote(freshLog)} 2>&1`,
-      comment: "ClamAV Control: nightly definitions",
-    },
-    {
-      title: "Weekly full folder scan",
-      desc: "Sundays at 3:30 AM",
-      schedule: "30 3 * * 0",
-      command: `clamdscan --fdpass -v ${shQuote(root || "/path/to/your/scan/folder")} >> ${shQuote(scanLog)} 2>&1 || true`,
-      comment: "ClamAV Control: weekly scan",
-    },
-  ];
-}
+import type { CronJob, CronPreset } from "../types";
 
 export function CronPanel() {
   const [jobs, setJobs] = useState<CronJob[]>([]);
   const [raw, setRaw] = useState("");
   const [schedule, setSchedule] = useState("0 3 * * *");
-  const [command, setCommand] = useState("freshclam --foreground --stdout");
+  const [command, setCommand] = useState("");
   const [comment, setComment] = useState("ClamAV Control job");
   const [msg, setMsg] = useState<string | null>(null);
-  const [scanRoot, setScanRoot] = useState("");
+  const [presets, setPresets] = useState<CronPreset[]>([]);
   const [cronBlocked, setCronBlocked] = useState(false);
-
-  const presets = buildPresets(scanRoot);
 
   const load = useCallback(async () => {
     setMsg(null);
     try {
-      const h = await api("/api/health");
-      if (h.ok) {
-        const hj = (await h.json()) as Health;
-        setScanRoot(hj.paths?.scanRoot || "");
-      }
       const r = await api("/api/cron");
       if (r.status === 501) {
         setCronBlocked(true);
@@ -59,12 +25,13 @@ export function CronPanel() {
         return;
       }
       setCronBlocked(false);
-      if (!r.ok) throw new Error(await r.text());
       const j = await r.json();
+      if (!r.ok) throw new Error(j.error);
       setJobs(j.jobs || []);
       setRaw(j.raw || "");
+      setPresets(j.presets || []);
     } catch (e) {
-      setMsg(String(e));
+      setMsg(errorText(e));
     }
   }, []);
 
@@ -75,28 +42,22 @@ export function CronPanel() {
   const add = async () => {
     setMsg(null);
     try {
-      const r = await api("/api/cron", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ schedule, command, comment }),
-      });
-      if (!r.ok) throw new Error(await r.text());
+      await requestJson("/api/cron", "POST", { schedule, command, comment });
       await load();
       setMsg("Job added to your crontab.");
     } catch (e) {
-      setMsg(String(e));
+      setMsg(errorText(e));
     }
   };
 
-  const remove = async (id: number) => {
+  const remove = async ({ id, line }: CronJob) => {
     setMsg(null);
     try {
-      const r = await api(`/api/cron/${id}`, { method: "DELETE" });
-      if (!r.ok) throw new Error(await r.text());
+      await requestJson(`/api/cron/${id}`, "DELETE", { line });
       await load();
       setMsg("Job removed.");
     } catch (e) {
-      setMsg(String(e));
+      setMsg(errorText(e));
     }
   };
 
@@ -167,6 +128,7 @@ export function CronPanel() {
         type="text"
         value={command}
         onChange={(e) => setCommand(e.target.value)}
+        placeholder="Pick a preset above or type a command"
         className="cron-input"
       />
       <label htmlFor="cmt">Note (comment above the job)</label>
@@ -178,7 +140,7 @@ export function CronPanel() {
         className="cron-input cron-input-last"
       />
       <div className="action-grid">
-        <button type="button" className="btn btn-primary" onClick={add}>
+        <button type="button" className="btn btn-primary" onClick={add} disabled={!schedule.trim() || !command.trim()}>
           <Plus size={14} aria-hidden /> Add to crontab
         </button>
         <button type="button" className="btn btn-ghost" onClick={load}>
@@ -188,7 +150,7 @@ export function CronPanel() {
 
       {msg && <p className="hint">{msg}</p>}
 
-      <p className="section-label section-gap">Active timer scans</p>
+      <p className="section-label section-gap">Scheduled jobs</p>
       {jobs.length === 0 && (
         <EmptyState icon={CalendarClock} title="No active jobs yet">
           Use a quick preset above, or write your own schedule and add it to your crontab.
@@ -202,7 +164,7 @@ export function CronPanel() {
                 <div className="job-meta">Job #{index + 1}</div>
                 <div className="job-line">{j.line}</div>
               </div>
-              <button type="button" className="btn btn-danger" onClick={() => remove(j.id)}>
+              <button type="button" className="btn btn-danger" onClick={() => remove(j)}>
                 Remove
               </button>
             </div>

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FolderOpen, HardDrive, Play, Search } from "lucide-react";
-import { api } from "../api";
+import { api, errorText, requestJson } from "../api";
 import { Banner } from "../components";
 import {
   EMPTY_SCAN_SESSION,
@@ -64,7 +64,7 @@ function ScanLogViewer({ lines, running }: { lines: ScanLine[]; running: boolean
               ? "scan-log-skip"
               : "scan-log-ok";
         const tag =
-          l.status === "found" ? "THREAT" : l.status === "skip" ? "ERROR" : "OK";
+          l.status === "found" ? "THREAT" : l.status === "skip" ? "SKIPPED" : "OK";
         return (
           <div key={i} className={`scan-log-line ${cls}`}>
             <span className="scan-log-tag">{tag}</span>
@@ -84,12 +84,10 @@ export function ScanPanel({
   health,
   session,
   setSession,
-  onRefresh: _onRefresh,
 }: {
   health: Health | null;
   session: ScanSessionState;
   setSession: React.Dispatch<React.SetStateAction<ScanSessionState>>;
-  onRefresh: (silent?: boolean) => void | Promise<void>;
 }) {
   const [mode, setMode] = useState<ScanMode>("quick");
   const [customPath, setCustomPath] = useState(".");
@@ -140,8 +138,14 @@ export function ScanPanel({
     const giveUp = (reason: string) => {
       es.close();
       esRef.current = null;
-      setActiveScanId(null);
-      if (!streamDoneRef.current) setScanErr(reason);
+      // Without a stream there are no more updates, so end the session here
+      // instead of leaving it on "running" with a dead Cancel button.
+      setSession((s) => ({
+        activeScanId: null,
+        pendingStart: false,
+        live: s.live && { ...s.live, status: "error", spawnError: reason },
+        scanErr: s.live ? null : reason,
+      }));
     };
     es.onmessage = (ev) => {
       try {
@@ -180,7 +184,7 @@ export function ScanPanel({
           return;
         }
       }
-      giveUp("Scan stream disconnected");
+      giveUp("Lost the connection to the scan. Check Recent scans for its result.");
     };
     return () => {
       es.close();
@@ -197,34 +201,24 @@ export function ScanPanel({
     esRef.current?.close();
     setActiveScanId(null);
     try {
-      const r = await api("/api/scan/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          mode,
-          path: mode === "custom" ? customPath : undefined,
-        }),
+      const j = await requestJson<{ scanId?: string }>("/api/scan/start", "POST", {
+        mode,
+        path: mode === "custom" ? customPath : undefined,
       });
-      const j = (await r.json()) as { scanId?: string; error?: string };
-      if (!r.ok) throw new Error(j.error || "Scan request failed");
       if (!j.scanId) throw new Error("No scan id returned");
       setActiveScanId(j.scanId);
-    } catch (e: unknown) {
+    } catch (e) {
       setPendingStart(false);
-      setScanErr(e instanceof Error ? e.message : String(e));
+      setScanErr(errorText(e));
     }
   };
 
   const cancelScan = async () => {
     if (!activeScanId) return;
     try {
-      await api("/api/scan/cancel", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: activeScanId }),
-      });
-    } catch (e: unknown) {
-      setScanErr(e instanceof Error ? e.message : String(e));
+      await requestJson("/api/scan/cancel", "POST", { id: activeScanId });
+    } catch (e) {
+      setScanErr(errorText(e));
     }
   };
 
@@ -241,6 +235,11 @@ export function ScanPanel({
     live?.filesPerSecond != null && live.filesPerSecond > 0
       ? `${live.filesPerSecond.toLocaleString()} files/s`
       : "";
+
+  const scannedText =
+    live &&
+    `${live.filesScanned.toLocaleString()} files checked` +
+      (live.skippedCount > 0 ? `, ${live.skippedCount.toLocaleString()} could not be read.` : ".");
 
   const summaryStatusCls =
     live?.status === "completed" && live.infectedCount === 0
@@ -287,7 +286,7 @@ export function ScanPanel({
 
           {mode === "quick" && scanMeta?.quickDirs && (
             <p className="hint scan-dirs-hint">
-              {scanMeta.quickDirs.map((d) => d.split("/").pop()).join(" · ")}
+              {scanMeta.quickDirs.map((d) => d.split(/[\\/]/).pop()).join(" · ")}
             </p>
           )}
 
@@ -399,10 +398,16 @@ export function ScanPanel({
       {finished && live && (
         <div className={`scan-summary-banner ${summaryStatusCls}`}>
           {live.status === "completed" && live.infectedCount === 0 && (
-            <>No threats found. {live.filesScanned.toLocaleString()} files scanned.</>
+            <>No threats found. {scannedText}</>
           )}
           {live.status === "completed" && live.infectedCount > 0 && (
-            <>{live.infectedCount} threat{live.infectedCount !== 1 ? "s" : ""} quarantined. {live.filesScanned.toLocaleString()} files scanned.</>
+            <>
+              {live.infectedCount} threat{live.infectedCount !== 1 ? "s" : ""} found,{" "}
+              {live.quarantinedCount === live.infectedCount
+                ? "all moved to quarantine"
+                : `${live.quarantinedCount} moved to quarantine. The rest are still in place (see below)`}
+              . {scannedText}
+            </>
           )}
           {live.status === "error" && (
             <>{live.spawnError || `Scan failed (exit code ${live.exitCode}).`}</>

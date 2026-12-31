@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { api } from "../api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { errorText, requestJson } from "../api";
 import { applyGuidedValues, guideFieldsFor, parseGuidedValues, type GuideField } from "../../clamavConfigGuide";
 
 const CUSTOM_SENTINEL = "__custom__";
@@ -94,21 +94,31 @@ export function ConfigPanel() {
   const [msg, setMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
+  // Nothing may be saved until `which` has been read, or one file's text could
+  // end up in the other.
+  const [loaded, setLoaded] = useState(false);
+  const loadIdRef = useRef(0);
+
   const fields = guideFieldsFor(which);
 
   const load = useCallback(async () => {
+    const loadId = ++loadIdRef.current;
     setLoading(true);
+    setLoaded(false);
     setMsg(null);
     try {
-      const r = await api(`/api/config/${which}`);
-      if (!r.ok) throw new Error(await r.text());
-      const j = await r.json();
-      setContent(j.content);
-      setGuidedValues(parseGuidedValues(j.content, guideFieldsFor(which)));
+      const { content: text } = await requestJson<{ content: string }>(`/api/config/${which}`);
+      if (loadId !== loadIdRef.current) return;
+      setContent(text);
+      setGuidedValues(parseGuidedValues(text, guideFieldsFor(which)));
+      setLoaded(true);
     } catch (e) {
-      setMsg(String(e));
+      if (loadId !== loadIdRef.current) return;
+      setContent("");
+      setGuidedValues({});
+      setMsg(errorText(e));
     } finally {
-      setLoading(false);
+      if (loadId === loadIdRef.current) setLoading(false);
     }
   }, [which]);
 
@@ -135,17 +145,12 @@ export function ConfigPanel() {
     setMsg(null);
     const bodyContent = editorMode === "guided" ? mergeGuidedIntoContent() : content;
     try {
-      const r = await api(`/api/config/${which}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content: bodyContent }),
-      });
-      if (!r.ok) throw new Error(await r.text());
+      await requestJson(`/api/config/${which}`, "PUT", { content: bodyContent });
       setContent(bodyContent);
       setGuidedValues(parseGuidedValues(bodyContent, fields));
-      setMsg("Saved. Restart the daemon from the Dashboard to apply changes.");
+      setMsg("Saved. Restart the daemon from the Status page to apply changes.");
     } catch (e) {
-      setMsg(String(e));
+      setMsg(errorText(e));
     } finally {
       setLoading(false);
     }
@@ -162,17 +167,12 @@ export function ConfigPanel() {
     setLoading(true);
     setMsg(null);
     try {
-      const r = await api("/api/config/reset", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ which: "both" }),
-      });
-      if (!r.ok) throw new Error(await r.text());
+      await requestJson("/api/config/reset", "POST", { which: "both" });
       await load();
       setEditorMode("raw");
       setMsg("Reset complete. Review paths, then restart the daemon.");
     } catch (e) {
-      setMsg(String(e));
+      setMsg(errorText(e));
     } finally {
       setLoading(false);
     }
@@ -237,7 +237,7 @@ export function ConfigPanel() {
             "Reload from disk"
           )}
         </button>
-        <button type="button" className="btn btn-primary" onClick={save} disabled={loading}>
+        <button type="button" className="btn btn-primary" onClick={save} disabled={loading || !loaded}>
           Save changes
         </button>
         {editorMode === "raw" && (
@@ -248,7 +248,7 @@ export function ConfigPanel() {
       </div>
 
       {editorMode === "guided" ? (
-        <>
+        loaded && <>
           <p className="guided-footnote">
             Showing frequently edited directives. Other settings remain in the file and appear in Raw mode.
           </p>
@@ -268,8 +268,8 @@ export function ConfigPanel() {
         </>
       ) : (
         <>
-          <label htmlFor="cfg">Full file (exactly as on disk after merge)</label>
-          <textarea id="cfg" value={content} onChange={(e) => setContent(e.target.value)} spellCheck={false} />
+          <label htmlFor="cfg">Full file (including unsaved guided edits)</label>
+          <textarea id="cfg" value={content} onChange={(e) => setContent(e.target.value)} disabled={!loaded} spellCheck={false} />
         </>
       )}
       {msg && <p className="hint">{msg}</p>}

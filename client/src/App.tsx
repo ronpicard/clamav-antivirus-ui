@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { AppNavigation, NAV_ITEMS, type TabId } from "./app/navigation";
-import { api } from "./app/api";
+import { errorText, requestJson } from "./app/api";
+import { useOncePerLaunch, useStoredFlag } from "./app/preferences";
 import { EMPTY_SCAN_SESSION, type Health, type ScanSessionState } from "./app/types";
 import { protectionProblems } from "./app/health";
 import { Dashboard } from "./app/panels/Dashboard";
@@ -14,48 +15,23 @@ import { DnsPanel } from "./app/panels/DnsPanel";
 import { SettingsPanel } from "./app/panels/SettingsPanel";
 import { InstructionsPanel } from "./app/panels/InstructionsPanel";
 
-export type { TerminalLogEntry } from "./app/types";
-
 export default function App() {
   const [tab, setTab] = useState<TabId>("home");
   const [health, setHealth] = useState<Health | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   const [scanSession, setScanSession] = useState<ScanSessionState>(EMPTY_SCAN_SESSION);
-  const [autoStartRealtime, setAutoStartRealtime] = useState(() => {
-    try {
-      return localStorage.getItem("clamav-autort-realtime") !== "0";
-    } catch {
-      return true;
-    }
-  });
-  const [autoStartDaemon, setAutoStartDaemon] = useState(() => {
-    try {
-      return localStorage.getItem("clamav-autostart-daemon") === "1";
-    } catch {
-      return false;
-    }
-  });
-  const [autoEnsureCronDefaults, setAutoEnsureCronDefaults] = useState(() => {
-    try {
-      return localStorage.getItem("clamav-autostart-cron") === "1";
-    } catch {
-      return false;
-    }
-  });
-  const autoRtAttemptedRef = useRef(false);
-  const autoDaemonAttemptedRef = useRef(false);
-  const autoCronAttemptedRef = useRef(false);
+  const [autoStartRealtime, setAutoStartRealtime] = useStoredFlag("clamav-autort-realtime", true);
+  const [autoStartDaemon, setAutoStartDaemon] = useStoredFlag("clamav-autostart-daemon", false);
+  const [autoEnsureCronDefaults, setAutoEnsureCronDefaults] = useStoredFlag("clamav-autostart-cron", false);
 
   const refresh = useCallback(async (silent?: boolean) => {
     if (!silent) setLoading(true);
     setErr(null);
     try {
-      const r = await api("/api/health");
-      if (!r.ok) throw new Error(await r.text());
-      setHealth(await r.json());
+      setHealth(await requestJson<Health>("/api/health"));
     } catch (e) {
-      setErr(String(e));
+      setErr(errorText(e));
     } finally {
       if (!silent) setLoading(false);
     }
@@ -65,92 +41,18 @@ export default function App() {
     void refresh();
   }, [refresh]);
 
-  useEffect(() => {
-    if (!autoStartRealtime) {
-      autoRtAttemptedRef.current = false;
-    }
-  }, [autoStartRealtime]);
-
-  useEffect(() => {
-    if (err || !health || !autoStartRealtime) return;
-    if (health.realtimeMonitor?.running) return;
-    if (autoRtAttemptedRef.current) return;
-    autoRtAttemptedRef.current = true;
-    void (async () => {
-      try {
-        const r = await api("/api/realtime/start", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: "{}",
-        });
-        const j = (await r.json()) as { ok?: boolean };
-        if (j.ok) {
-          await refresh(true);
-        } else {
-          autoRtAttemptedRef.current = false;
-        }
-      } catch {
-        autoRtAttemptedRef.current = false;
-      }
-    })();
-  }, [health, err, autoStartRealtime, refresh]);
-
-  useEffect(() => {
-    if (!autoStartDaemon) {
-      autoDaemonAttemptedRef.current = false;
-    }
-  }, [autoStartDaemon]);
-
-  useEffect(() => {
-    if (err || !health || !autoStartDaemon) return;
-    if (health.clamav?.daemonResponding) return;
-    if (autoDaemonAttemptedRef.current) return;
-    autoDaemonAttemptedRef.current = true;
-    void (async () => {
-      try {
-        const r = await api("/api/actions/clamd-service", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "start" }),
-        });
-        const j = (await r.json()) as { ok?: boolean };
-        if (j.ok) {
-          await refresh(true);
-        } else {
-          autoDaemonAttemptedRef.current = false;
-        }
-      } catch {
-        autoDaemonAttemptedRef.current = false;
-      }
-    })();
-  }, [health, err, autoStartDaemon, refresh]);
-
-  useEffect(() => {
-    if (!autoEnsureCronDefaults) {
-      autoCronAttemptedRef.current = false;
-    }
-  }, [autoEnsureCronDefaults]);
-
-  useEffect(() => {
-    if (err || !health || !autoEnsureCronDefaults) return;
-    if (autoCronAttemptedRef.current) return;
-    autoCronAttemptedRef.current = true;
-    void (async () => {
-      try {
-        const r = await api("/api/cron/ensure-defaults", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: "{}",
-        });
-        const j = (await r.json()) as { ok?: boolean; skipped?: boolean };
-        if (!r.ok || j.ok === false) {
-          autoCronAttemptedRef.current = false;
-        }
-      } catch {
-        autoCronAttemptedRef.current = false;
-      }
-    })();
-  }, [health, err, autoEnsureCronDefaults]);
+  const ready = !!health && !err;
+  useOncePerLaunch(autoStartRealtime, ready, async () => {
+    if (health?.realtimeMonitor?.running) return;
+    await requestJson("/api/realtime/start", "POST", {});
+    await refresh(true);
+  });
+  useOncePerLaunch(autoStartDaemon, ready, async () => {
+    if (health?.clamav.daemonResponding) return;
+    await requestJson("/api/actions/clamd-service", "POST", { action: "start" });
+    await refresh(true);
+  });
+  useOncePerLaunch(autoEnsureCronDefaults, ready, () => requestJson("/api/cron/ensure-defaults", "POST", {}));
 
   const activeTab = NAV_ITEMS.find((item) => item.id === tab) ?? NAV_ITEMS[0];
   const problems = protectionProblems(health);
@@ -216,7 +118,7 @@ export default function App() {
           {tab === "instructions" && <InstructionsPanel />}
         </div>
         <div className={`panel-wrap panel-wrap-flex ${tab === "scan" ? "" : "scan-panel-hidden"}`}>
-          <ScanPanel health={health} session={scanSession} setSession={setScanSession} onRefresh={refresh} />
+          <ScanPanel health={health} session={scanSession} setSession={setScanSession} />
         </div>
       </main>
     </div>

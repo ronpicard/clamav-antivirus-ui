@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { RefreshCw, ShieldCheck } from "lucide-react";
-import { api } from "../api";
+import { errorText, requestJson } from "../api";
 import { Banner, EmptyState } from "../components";
 import type { QuarantineItem } from "../types";
 
@@ -20,13 +20,11 @@ export function QuarantinePanel() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const r = await api("/api/quarantine");
-      if (!r.ok) throw new Error(await r.text());
-      const j = (await r.json()) as { dir: string; items: QuarantineItem[] };
+      const j = await requestJson<{ dir: string; items: QuarantineItem[] }>("/api/quarantine");
       setItems(j.items || []);
       setDir(j.dir || "");
     } catch (e) {
-      setMsg({ ok: false, text: String(e) });
+      setMsg({ ok: false, text: errorText(e) });
     } finally {
       setLoading(false);
     }
@@ -40,12 +38,7 @@ export function QuarantinePanel() {
     setBusy(name);
     setMsg(null);
     try {
-      const r = await api("/api/quarantine/delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name }),
-      });
-      const j = (await r.json()) as { ok?: boolean; error?: string };
+      const j = await requestJson<{ ok?: boolean; error?: string }>("/api/quarantine/delete", "POST", { name });
       if (j.ok) {
         setMsg({ ok: true, text: `Deleted ${name}` });
         void load();
@@ -53,7 +46,7 @@ export function QuarantinePanel() {
         setMsg({ ok: false, text: j.error || "Delete failed" });
       }
     } catch (e) {
-      setMsg({ ok: false, text: String(e) });
+      setMsg({ ok: false, text: errorText(e) });
     } finally {
       setBusy(null);
     }
@@ -63,12 +56,7 @@ export function QuarantinePanel() {
     setBusy(name);
     setMsg(null);
     try {
-      const r = await api("/api/quarantine/restore", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name }),
-      });
-      const j = (await r.json()) as { ok?: boolean; error?: string; restoredTo?: string };
+      const j = await requestJson<{ ok?: boolean; error?: string; restoredTo?: string }>("/api/quarantine/restore", "POST", { name });
       if (j.ok) {
         setMsg({ ok: true, text: `Restored ${name} to ${j.restoredTo}` });
         void load();
@@ -76,7 +64,7 @@ export function QuarantinePanel() {
         setMsg({ ok: false, text: j.error || "Restore failed" });
       }
     } catch (e) {
-      setMsg({ ok: false, text: String(e) });
+      setMsg({ ok: false, text: errorText(e) });
     } finally {
       setBusy(null);
     }
@@ -87,20 +75,15 @@ export function QuarantinePanel() {
     setBusy("__all__");
     setMsg(null);
     try {
-      const r = await api("/api/quarantine/delete-all", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: "{}",
-      });
-      const j = (await r.json()) as { ok?: boolean; deleted?: number; error?: string };
+      const j = await requestJson<{ ok?: boolean; deleted?: number; error?: string }>("/api/quarantine/delete-all", "POST", {});
       if (j.ok) {
         setMsg({ ok: true, text: `Deleted ${j.deleted} file${j.deleted !== 1 ? "s" : ""}` });
-        void load();
       } else {
         setMsg({ ok: false, text: j.error || "Delete all failed" });
       }
+      void load();
     } catch (e) {
-      setMsg({ ok: false, text: String(e) });
+      setMsg({ ok: false, text: errorText(e) });
     } finally {
       setBusy(null);
     }

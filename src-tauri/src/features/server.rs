@@ -4,7 +4,7 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Public port the Tauri webview connects to. Axum binds here and is the
 /// only port the UI ever talks to.
@@ -14,6 +14,8 @@ const DEFAULT_PORT: u16 = 38471;
 const DEFAULT_PROXY_PORT: u16 = 38470;
 const HEALTH_TIMEOUT_MS: u64 = 15_000;
 const HEALTH_POLL_MS: u64 = 150;
+/// How long the helper gets to stop its own child processes before a kill.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 /// Resolve the port from the `CLAMAV_GUI_PORT` env var or fall back.
 pub fn port_from_env() -> u16 {
@@ -100,13 +102,16 @@ impl ServerHandle {
             // / Sec-Fetch-Site), so this lets Node reject a browser that tries
             // to reach its loopback port directly, bypassing the axum guard.
             .env("CLAMAV_PUBLIC_PORT", public_port.to_string())
-            .stdin(Stdio::null())
+            // Node exits, stopping any running scan, once this pipe closes. The
+            // OS closes it even when the shell crashes or is force-killed.
+            .env("CLAMAV_GUI_EXIT_WITH_PARENT", "1")
+            .stdin(Stdio::piped())
             .stdout(stdout)
             .stderr(stderr)
             .spawn()
             .map_err(|e| {
                 format!(
-                    "could not start `{}`: {e}. Install Node.js 20+ and ensure `node` is on PATH.",
+                    "could not start `{}`: {e}. Install Node.js 22+ and ensure `node` is on PATH.",
                     node.display()
                 )
             })?;
@@ -121,6 +126,14 @@ impl ServerHandle {
     pub fn shutdown(&self) {
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut child) = guard.take() {
+                drop(child.stdin.take());
+                let deadline = Instant::now() + SHUTDOWN_GRACE;
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -134,9 +147,10 @@ impl Drop for ServerHandle {
     }
 }
 
-/// Poll `/api/health` until success or timeout.
+/// Poll `/api/ready` until success or timeout. (`/api/health` runs a dozen
+/// external commands and can take longer than a probe is willing to wait.)
 pub async fn await_health(port: u16) -> Result<(), String> {
-    let url = format!("http://127.0.0.1:{port}/api/health");
+    let url = format!("http://127.0.0.1:{port}/api/ready");
     let attempts = HEALTH_TIMEOUT_MS / HEALTH_POLL_MS;
     for _ in 0..attempts {
         if tcp_probe(port).await {
@@ -225,7 +239,7 @@ fn locate_node() -> Result<PathBuf, String> {
     if let Some(p) = which("node") {
         return Ok(p);
     }
-    Err("Node.js runtime not found: the bundled sidecar is missing and `node` is not on PATH. Reinstall the app, or install Node.js 20+.".into())
+    Err("Node.js runtime not found: the bundled sidecar is missing and `node` is not on PATH. Reinstall the app, or install Node.js 22+.".into())
 }
 
 fn bundled_node() -> Option<PathBuf> {

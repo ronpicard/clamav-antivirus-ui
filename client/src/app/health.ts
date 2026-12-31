@@ -1,7 +1,7 @@
 import type { Health } from "./types";
 
 export type ProtectionProblem = {
-  id: "install" | "realtime" | "firewall";
+  id: "install" | "definitions" | "realtime" | "firewall";
   text: string;
   short: string;
 };
@@ -22,6 +22,13 @@ export function protectionProblems(health: Health | null): ProtectionProblem[] {
       id: "install",
       text: "ClamAV is not installed on this computer.",
       short: "ClamAV is not installed",
+    });
+  }
+  if (installed && c.definitionsInstalled === false) {
+    problems.push({
+      id: "definitions",
+      text: "No virus definitions are installed, so nothing can be scanned yet.",
+      short: "No virus definitions",
     });
   }
   if (installed && !health.realtimeMonitor?.running) {

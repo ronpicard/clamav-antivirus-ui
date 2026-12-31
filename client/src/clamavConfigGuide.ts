@@ -159,31 +159,33 @@ export function parseGuidedValues(raw: string, fields: GuideField[]): Record<str
   return out;
 }
 
+/**
+ * Set `key` where it already stands. Some directives (DatabaseMirror, …) may
+ * repeat; only the first, which is the one the guide shows, is changed. An empty
+ * value removes the directive.
+ */
 export function setDirectiveLine(raw: string, key: string, value: string): string {
   const lines = raw.split("\n");
-  const filtered = lines.filter((line) => {
-    const t = line.trim();
-    if (!t || t.startsWith("#")) return true;
-    const first = t.split(/\s+/)[0];
-    return first !== key;
-  });
-  let body = filtered.join("\n").replace(/\s+$/, "");
+  const isDirective = (line: string) => line.trim().split(/\s+/)[0] === key;
   const v = value.trim();
-  if (v !== "") {
-    body += (body ? "\n" : "") + `${key} ${v}`;
+  if (v === "") return lines.filter((line) => !isDirective(line)).join("\n");
+  const index = lines.findIndex(isDirective);
+  if (index !== -1) {
+    lines[index] = `${key} ${v}`;
+    return lines.join("\n");
   }
-  return body ? `${body}\n` : "";
+  return `${raw}${raw === "" || raw.endsWith("\n") ? "" : "\n"}${key} ${v}\n`;
 }
 
+/** Write the edited fields into `raw`, leaving every other line untouched. */
 export function applyGuidedValues(
   raw: string,
   fields: GuideField[],
   values: Record<string, string>
 ): string {
-  let out = raw;
-  for (const f of fields) {
-    const v = values[f.key] ?? "";
-    out = setDirectiveLine(out, f.key, v);
-  }
-  return out;
+  const current = parseGuidedValues(raw, fields);
+  return fields.reduce((text, { key }) => {
+    const next = (values[key] ?? "").trim();
+    return next === current[key] ? text : setDirectiveLine(text, key, next);
+  }, raw);
 }

@@ -6,14 +6,14 @@
 
 **ClamAV** is a free, open-source antivirus toolkit maintained under **[Cisco Talos / ClamAV](https://www.clamav.net/)**. It detects malware using regularly updated **signature databases**, and is widely used on servers and desktops (Linux, macOS, Windows). Typical components include **`freshclam`** (download signature updates), **`clamd`** (a background scanning daemon), and **`clamdscan`** / **`clamscan`** (run scans from the command line). You install that engine yourself (Homebrew, your Linux package manager, or the Windows installer from [clamav.net](https://www.clamav.net/)); **ClamAV Control** does not ship or embed the antivirus engine and only talks to the ClamAV tools already on your system. Licensing and trademarks for ClamAV itself are separate from this project (see the **License** section at the end of this file).
 
-See **Features** below for the full list of what the panel can do (dashboard, scans, quarantine, config, schedules, DNS, settings, and more).
+See **Features** below for the full list of what the panel can do (status, scans, quarantine, config, schedules, DNS, settings, and more).
 
 ## How it is built
 
 | Layer | Folder | Stack |
 |-------|--------|-------|
 | **Desktop shell + API** | `src-tauri/` | **Tauri 2** + Rust. Runs an in-process **axum** HTTP server that serves the UI and the natively ported `/api/*` routes, proxies the rest to the Node helper (strangler migration), and opens the WebView. |
-| **Legacy helper** | `server/` | **Node.js / Express** — still handles the un-ported routes that talk to ClamAV (`freshclam`, `clamdscan`, etc.), DNS, cron. Bound to `127.0.0.1` only; being retired route-by-route. |
+| **Legacy helper** | `server/` | **Node.js / Express** — still handles the un-ported routes that talk to ClamAV (`freshclam`, `clamscan`, etc.), DNS, cron. `index.js` only wires things together; each feature lives in `server/features/` and common code in `server/shared/`. Bound to `127.0.0.1` only; being retired route-by-route. |
 | **Web UI** | `client/` | **React + TypeScript (Vite)**. Production assets in `client/dist/`. |
 
 At runtime the Tauri shell serves **axum on `127.0.0.1:38471`** (override with **`CLAMAV_GUI_PORT`**) and points the WebView at that URL. Axum answers the natively ported `/api/*` routes itself and forwards everything else to the Node helper on the internal port **`38470`** — so the existing same-origin React `fetch` and `EventSource` traffic keeps working unchanged while routes migrate to Rust.
@@ -24,12 +24,12 @@ The Tauri shell launches the Node helper on a **bundled Node.js runtime**, shipp
 
 | Area | What it does |
 |------|----------------|
-| **Dashboard** | Definitions, scanner, daemon, firewall, real-time monitor, and DNS status; enable/disable real-time monitoring; definitions update; firewall and service actions where applicable. |
-| **Real-time** | Full controls for folder monitoring (same engine as the Dashboard shortcut). |
+| **Status** | Definitions, scanner, daemon, firewall, real-time monitor, and DNS status; enable/disable real-time monitoring; definitions update; firewall and service actions where applicable. |
+| **Real-time** | Full controls for folder monitoring (same engine as the Status shortcut). |
 | **Scan** | Standard / full / custom scans with streaming log, progress, and time estimates. |
 | **Quarantine** | Review, restore, or delete quarantined files. |
 | **Schedules** | Cron presets and raw crontab (macOS / Linux). |
-| **Config** | Guided or raw editing of ClamAV config files. |
+| **Engine config** | Guided or raw editing of ClamAV config files. |
 | **DNS** | Presets (e.g. OpenDNS, Google, Cloudflare), DHCP / automatic, or custom servers on supported platforms. |
 | **Settings** | Refresh behavior, optional auto-start for real-time monitoring and the ClamAV daemon, optional default cron jobs on app open. |
 | **Help** | In-app help and tab overview. |
@@ -39,8 +39,8 @@ The Tauri shell launches the Node helper on a **bundled Node.js runtime**, shipp
 
 ### Build
 
-- **Rust stable (1.77+)** — [rustup](https://rustup.rs/).
-- **Node.js 20+** with **`npm`**.
+- **Rust stable (1.88+)** — [rustup](https://rustup.rs/).
+- **Node.js 22+** with **`npm`**.
 - **Linux only** (build host): WebKitGTK + GTK dev headers — see `.github/workflows/ci.yml`.
 
 ### Runtime (packaged app)
@@ -60,8 +60,8 @@ make install         # one-time: install root + client + server deps
 make dev             # run the Tauri desktop app in dev mode
 make build           # build a release bundle for THIS OS
 make check           # cargo check + client build (CI-style smoke)
-make test            # Node script tests + all Rust tests (unit + integration)
-make lint            # TypeScript build + `cargo clippy -D warnings`
+make test            # script, Node helper and Rust tests
+make lint            # type check + client build + `cargo clippy -D warnings`
 make icons           # regenerate `build/`, `client/public/`, and `src-tauri/icons/`
 make bump-version VERSION=1.1.0   # update version in all 5 places
 make release VERSION=1.1.0        # bump + commit + tag + push (triggers CI)
@@ -80,7 +80,7 @@ make install
 make dev
 ```
 
-`make dev` stages everything (server deps + client build + resource sync) and launches Tauri's dev runtime, which boots the Node helper on **`127.0.0.1:38471`** and opens a window pointed at it.
+`make dev` stages everything (server deps + client build + resource sync) and launches Tauri's dev runtime, which starts the Node helper on **`127.0.0.1:38470`** and the public server on **`127.0.0.1:38471`**, and opens a window pointed at the latter.
 
 ### UI development (hot reload)
 
@@ -114,15 +114,16 @@ Open **http://127.0.0.1:3000** (default port; set **`PORT`** if needed). The ser
 
 ```bash
 make stage    # one-time per checkout: stage resources so the Tauri build script is satisfied
-make test     # Node script tests + all Rust tests
+make test     # script, Node helper and Rust tests
 ```
 
-`make test` runs two suites:
+`make test` runs three suites:
 
 - **Node script tests** — `node --test "scripts/*.test.mjs"` (built-in Node test runner, no extra dependencies) covers the version-bump and resource-staging helpers, including a regression test for the v2.0.0 symlink-staging bug.
+- **Node helper tests** — `node --test "server/**/*.test.js"` covers parsing, crontab editing, file moves and config handling, and starts the real helper in a throwaway home folder with a stand-in `crontab`. They need neither ClamAV nor your real crontab.
 - **Rust tests** — `cargo test --locked` in `src-tauri/` runs the colocated unit tests (`#[cfg(test)]` modules next to each `features/` module: DNS presets, config, scan history, quarantine, error mapping, exec, paths) plus the integration test `src-tauri/tests/api_strangler.rs`, which boots the axum router and exercises every natively ported route.
 
-The integration test's proxy fall-through assertions only run when **`CLAMAV_GUI_NODE_PORT`** points at a running Node helper (see the comment at the top of [api_strangler.rs](src-tauri/tests/api_strangler.rs)); without it those assertions are skipped, which keeps `cargo test` deterministic in CI. CI runs both suites on Linux, macOS, and Windows for every push and PR.
+The integration test's proxy fall-through assertions only run when **`CLAMAV_GUI_NODE_PORT`** points at a running Node helper (see the comment at the top of [api_strangler.rs](src-tauri/tests/api_strangler.rs)); without it those assertions are skipped, which keeps `cargo test` deterministic in CI. CI runs all three suites on Linux, macOS, and Windows for every push and PR.
 
 ## Build installers
 
@@ -135,7 +136,7 @@ Outputs land under **`src-tauri/target/release/bundle/`**: `.dmg` / `.app` on ma
 
 ### Continuous builds on GitHub
 
-- **`.github/workflows/ci.yml`** runs cargo check, the Node script tests, all Rust tests, and a Tauri build on **Linux, macOS, and Windows** for every push and PR.
+- **`.github/workflows/ci.yml`** runs clippy, the script, Node helper and Rust tests, and a Tauri build on **Linux, macOS, and Windows** for every push and PR.
 - **`.github/workflows/release.yml`** runs the same matrix on a tag push (e.g. **`v1.0.0`**) and uploads all three platforms to a **[GitHub Release](https://github.com/ronpicard/clamav-antivirus-ui/releases)** via `tauri-apps/tauri-action`.
 
 **Unsigned builds:** On **macOS**, use **Right-click → Open** the first time. On **Windows**, SmartScreen may show "Windows protected your PC" for an unknown publisher — use **More info → Run anyway** if you trust the build. Code signing is not configured in this repo.
@@ -150,7 +151,7 @@ make icons    # regenerates everything end-to-end
 
 ## Where files go
 
-- **Scan folder:** `Documents/ClamAV-Scan` (created automatically; path is shown on the Dashboard).
+- **Scan folder:** `Documents/ClamAV-Scan` (created automatically).
 - **Config paths:** Detected for typical Homebrew (Apple Silicon / Intel), Linux `/etc/clamav`, and Windows under Program Files when applicable.
 - **Cron:** Supported on **Linux and macOS** only. On **Windows**, use Task Scheduler.
 
@@ -161,8 +162,8 @@ If the window does not appear, check **`server.log`** in the app's user-data fol
 | OS | Typical path |
 |----|----------------|
 | **macOS** | `~/Library/Application Support/dev.clamav.gui/server.log` |
-| **Windows** | `%APPDATA%\dev.clamav.gui\server.log` |
-| **Linux** | `~/.config/dev.clamav.gui/server.log` |
+| **Windows** | `%LOCALAPPDATA%\dev.clamav.gui\server.log` |
+| **Linux** | `~/.local/share/dev.clamav.gui/server.log` |
 
 If the folder name differs (older Electron builds used `clamav-antivirus-control-gui`), look under the same parent for any `clamav` / `dev.clamav.gui` directory.
 

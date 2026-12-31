@@ -8,7 +8,71 @@ project follows semantic versioning.
 
 ## [Unreleased]
 
-_Nothing yet — additions accumulate here for the next release._
+### Added
+- The Status page says when no virus definitions are installed, offers to
+  download them, and shows when they were last updated. Previously a fresh
+  ClamAV install showed "You're protected" while every scan failed.
+- Scan results show how many threats were really quarantined and how many
+  files could not be read.
+- Node helper tests (`make test`, CI) and a type check in the client build.
+  CI now runs clippy instead of `cargo check`.
+
+### Changed
+- The 4,000-line `server/index.js` is split into `server/features/` and
+  `server/shared/`.
+- Real-time protection waits until a file stops changing, so a download is
+  scanned once, when complete.
+- Automatic starts (real-time, daemon, cron defaults) are attempted once per
+  launch. A failure used to ask for the administrator password again on every
+  status refresh, and turning real-time protection off could turn it back on.
+- Cron presets use absolute paths, because cron's `PATH` does not include
+  Homebrew. "Ensure default jobs" repairs presets added by older versions.
+- The bundled Node.js is 22.24.0 (was 22.12.0). Building needs Rust 1.88+,
+  which the locked dependencies already required, and Node.js 22+.
+
+### Fixed
+- Adding a scheduled job could erase the whole crontab when the existing one
+  could not be read.
+- An invalid cron schedule crashed the helper, as did any other unexpected
+  error in a request.
+- Removing a scheduled job could remove the wrong one if the crontab had
+  changed since it was listed.
+- Restoring from quarantine overwrote a file of the same name on the Desktop.
+  Restored files are no longer quarantined again immediately.
+- Quarantined files whose names start with a dot were hidden.
+- Clean files with "found" in their name were reported as threats by real-time
+  protection.
+- One unreadable file made a whole scan fail.
+- The scan view was never told that a scan had finished, so "Recent scans"
+  stayed out of date; losing the connection left it on "running" forever.
+- Full scans went through virtual file systems, and on macOS the data volume
+  twice.
+- The engine config page could save one file's text into the other after a
+  failed load. Guided edits no longer move lines or drop repeated directives.
+- Resetting config files used Debian paths on macOS and Windows.
+- Turning firewalld off on Linux did nothing. Firewall changes are now
+  verified, and password prompts no longer time out after a few seconds.
+- DNS on Linux handles connection names containing a colon.
+- The app could report a failed start on slow machines, because it waited on
+  the full health check.
+- Scans and file watchers kept running after the app quit or crashed.
+- ClamAV was reported as not installed, with its controls disabled, when only
+  `clamd.conf` was missing, as it is right after a Homebrew install.
+- Failed scans show the scanner's error instead of its summary table.
+- ClamAV installed while the app is open is found without a restart.
+
+### Removed
+- The old AI rulebook files for Claude, Cline, Cursor, OpenCode, Windsurf and
+  GitHub Copilot.
+- Unused API routes `/api/scan` (POST), `/api/actions/realtime` and
+  `/api/actions/restart-clamd`, the `cors` package, and unused Rust crates.
+
+### Security
+- Administrator scripts on macOS are written to a private folder instead of a
+  predictable name in `/tmp`, which another local user could have hijacked.
+- Commands elevated on Windows are quoted correctly.
+- Updated dependencies with known vulnerabilities, including vite, sharp,
+  proxy-addr, body-parser, qs, cookie and serde_with.
 
 ## [2.2.0] - 2026-09-02
 

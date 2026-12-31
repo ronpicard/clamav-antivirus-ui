@@ -27,6 +27,12 @@ function dnsDashboardLine(dns: Health["dns"] | undefined): { text: string; title
   return { text: dns.servers.join(", "), title };
 }
 
+function definitionsLine(clamav: Health["clamav"] | undefined): string {
+  if (clamav?.definitionsInstalled === false) return "Not downloaded yet. Scans can't run without them";
+  if (!clamav?.definitionsUpdatedAt) return "Keep threat signatures up to date";
+  return `Last updated ${new Date(clamav.definitionsUpdatedAt).toLocaleDateString()}`;
+}
+
 function StatusPill({
   state,
   label,
@@ -308,7 +314,9 @@ export function Dashboard({
   const heroFix =
     firstProblem?.id === "install"
       ? { label: "Open Setup", onFix: () => onNavigate("auto-install") }
-      : null;
+      : firstProblem?.id === "definitions"
+        ? { label: "Download definitions", onFix: runFreshclam }
+        : null;
   const protectedNow = problems.length === 0;
 
   return (
@@ -424,12 +432,12 @@ export function Dashboard({
             </div>
 
             <div className="feature-row">
-              <span className={`feature-icon ${installed ? "on" : ""}`} aria-hidden>
+              <span className={`feature-icon ${c?.definitionsInstalled ? "on" : ""}`} aria-hidden>
                 <Database size={18} strokeWidth={1.8} />
               </span>
               <div className="feature-text">
                 <strong>Virus definitions</strong>
-                <span>Keep threat signatures up to date</span>
+                <span>{definitionsLine(c)}</span>
               </div>
               <button
                 type="button"

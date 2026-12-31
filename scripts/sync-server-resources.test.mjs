@@ -55,10 +55,11 @@ test("copyTree copies regular files and creates parent directories", (t) => {
   assert.equal(fs.readFileSync(path.join(dest, "index.js"), "utf8"), "ok\n");
 });
 
-test("SERVER_FILTER excludes .git path segments only", () => {
+test("SERVER_FILTER excludes .git path segments and test files", () => {
   assert.equal(SERVER_FILTER(path.join("server", ".git", "config")), false);
   assert.equal(SERVER_FILTER(path.join("server", ".git")), false);
   assert.equal(SERVER_FILTER(path.join("server", "index.js")), true);
+  assert.equal(SERVER_FILTER(path.join("server", "index.test.js")), false);
   // A file merely containing ".git" in its name must not be filtered.
   assert.equal(SERVER_FILTER(path.join("server", ".gitignore")), true);
 });

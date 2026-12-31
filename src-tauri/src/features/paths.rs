@@ -20,8 +20,8 @@ pub fn resources_root(handle: &AppHandle) -> PathBuf {
 /// Per-user log file path. Mirrors the Electron app's location semantics by
 /// using Tauri's app-local-data dir, which maps to:
 ///   macOS:   ~/Library/Application Support/<bundleId>/server.log
-///   Windows: %APPDATA%/<bundleId>/server.log
-///   Linux:   ~/.config/<bundleId>/server.log
+///   Windows: %LOCALAPPDATA%/<bundleId>/server.log
+///   Linux:   ~/.local/share/<bundleId>/server.log
 pub fn server_log_path(handle: &AppHandle) -> PathBuf {
     let dir = handle
         .path()
@@ -54,19 +54,36 @@ pub fn scan_root(handle: &AppHandle) -> PathBuf {
 }
 
 /// Default quarantine directory (`~/Documents/ClamAV-Quarantine`).
-/// Mirrors `server/index.js` § `QUARANTINE_DIR`.
+/// Mirrors `QUARANTINE_DIR` in `server/shared/environment.js`.
 pub fn quarantine_dir(handle: &AppHandle) -> PathBuf {
     documents_base(handle).join("ClamAV-Quarantine")
 }
 
 /// Resolved paths to `clamd.conf` / `freshclam.conf` for the host platform.
-/// Mirrors `server/index.js` § `hostDefaultConfPaths()`.
+/// Mirrors `hostDefaultConfPaths()` in `server/shared/environment.js`.
 pub struct ClamavConfPaths {
     pub clamd: PathBuf,
     pub freshclam: PathBuf,
 }
 
+/// Config paths the app reads. `CLAMD_CONF` / `FRESHCLAM_CONF` override the
+/// platform defaults, as they do in the Node helper; otherwise the editor would
+/// show one file and save another.
 pub fn clamav_conf_paths() -> ClamavConfPaths {
+    let defaults = default_conf_paths();
+    ClamavConfPaths {
+        clamd: env_path("CLAMD_CONF").unwrap_or(defaults.clamd),
+        freshclam: env_path("FRESHCLAM_CONF").unwrap_or(defaults.freshclam),
+    }
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn default_conf_paths() -> ClamavConfPaths {
     if cfg!(target_os = "macos") {
         let arm = Path::new("/opt/homebrew/etc/clamav");
         let intel = Path::new("/usr/local/etc/clamav");
@@ -108,7 +125,7 @@ mod tests {
 
     #[test]
     fn conf_paths_are_absolute_and_named_for_their_daemon() {
-        let paths = clamav_conf_paths();
+        let paths = default_conf_paths();
 
         assert!(paths.clamd.is_absolute());
         assert!(paths.freshclam.is_absolute());
@@ -118,7 +135,7 @@ mod tests {
 
     #[test]
     fn clamd_and_freshclam_confs_live_in_the_same_directory() {
-        let paths = clamav_conf_paths();
+        let paths = default_conf_paths();
 
         assert_eq!(paths.clamd.parent(), paths.freshclam.parent());
     }

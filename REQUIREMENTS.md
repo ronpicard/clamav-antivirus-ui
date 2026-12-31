@@ -6,25 +6,32 @@ Source of truth for product, runtime, and build requirements of
 ## Functional
 
 - The desktop app MUST surface ClamAV daemon, definitions, scanner,
-  firewall, real-time monitor, and DNS status in one Dashboard.
+  firewall, real-time monitor, and DNS status on one Status page.
 - The desktop app MUST run on macOS (10.15+), Windows 10+, and Linux
   (Debian/Ubuntu-class distros via `.deb` / `.AppImage`).
 - The app MUST NOT replace ClamAV — it MUST only orchestrate the user's
   installed ClamAV tools and OS facilities.
 - Real-time folder monitoring SHOULD be controllable from both the
-  Dashboard shortcut and the Real-time tab.
-- Scans SHOULD show live progress and an ETA.
+  Status page shortcut and the Real-time tab.
+- Scans SHOULD show live progress and an ETA, and MUST report how many
+  files were quarantined and how many could not be read.
+- The app MUST NOT report the device as protected when no virus
+  definitions are installed.
+- The app MUST NOT overwrite user files when restoring from quarantine, and
+  MUST NOT write a crontab or config file it failed to read or back up.
 - DNS controls SHOULD support presets (OpenDNS / Google / Cloudflare /
   family-safe variants) plus custom and DHCP.
 - Schedules MUST use cron presets and a raw editor on macOS / Linux.
 - Settings MUST allow optional auto-start of real-time monitoring,
-  daemon, and default cron jobs on app open.
+  daemon, and default cron jobs on app open. Each is attempted once per
+  launch.
 
 ## Non-functional
 
 - Installer download size SHOULD be substantially smaller than the
   Electron-era builds (Tauri 2 shell, OS WebView, no Chromium).
 - The app MUST NOT bind to anything other than `127.0.0.1`.
+- Scans and file watchers MUST NOT outlive the desktop app.
 - The app MUST NOT log secrets, credentials, or full payment data.
 
 ## Build / runtime
@@ -33,7 +40,7 @@ Source of truth for product, runtime, and build requirements of
   (`scripts/fetch-node-sidecar.mjs` stages it; `bundle.externalBin` ships
   it) — no system Node needed. PATH `node` is only a fallback. The helper
   itself is still being retired — see "Planned" below.
-- Build: **Rust stable** (1.77+), **Node.js 20+**, and **GNU Make**.
+- Build: **Rust stable** (1.88+), **Node.js 22+**, and **GNU Make**.
   Linux builders need WebKitGTK and GTK dev headers (see
   `.github/workflows/ci.yml`).
 - The canonical command-line interface is `make` (see `make help` or
@@ -44,15 +51,15 @@ Source of truth for product, runtime, and build requirements of
 ## Planned (in progress)
 
 - **Drop the Node runtime requirement** — port the Express server
-  (`server/index.js`) to an in-process **axum** HTTP server inside the
+  (`server/`) to an in-process **axum** HTTP server inside the
   Tauri shell, feature-by-feature (strangler pattern).
   - **Phase 1 — DONE.** Axum is live on the public port; `/api/dns/presets`,
     `/api/scan/history`, `/api/quarantine`, and `/api/config/:which` (GET)
     are native; everything else proxies to the Node helper on the
     internal port; integration test in `src-tauri/tests/api_strangler.rs`.
   - **Phase 2 — Writes & shell-outs**: `/api/config/:which` (PUT),
-    `/api/config/reset`, `/api/actions/{firewall, restart-clamd,
-    freshclam, clamd-service, realtime}`, `/api/dns/{status, apply}`.
+    `/api/config/reset`, `/api/actions/{firewall, freshclam,
+    clamd-service}`, `/api/quarantine/*`, `/api/cron/*`, `/api/dns/{status, apply}`.
   - **Phase 3 — SSE streams**: `/api/scan/stream`, `/api/scan/{start,
     cancel}`, `/api/actions/freshclam-stream`, `/api/realtime/stream`.
   - **Phase 4 — Install/uninstall flows**: `/api/install/{status, step,
@@ -89,8 +96,8 @@ Source of truth for product, runtime, and build requirements of
 
 - **CI on `main`** must build green on `macos-latest`, `ubuntu-latest`, and
   `windows-latest` (`.github/workflows/ci.yml`). This validates resource
-  staging, `cargo check --locked`, the test suites (`make test`: Node
-  script tests + Rust unit and integration tests), and a real Tauri bundle
+  staging, `cargo clippy --locked`, the test suites (`make test`: script
+  tests, Node helper tests, Rust unit and integration tests), and a real Tauri bundle
   on every OS.
 - **macOS smoke** (manual): `make dev` → `/api/health`, DNS, firewall, daemon,
   real-time monitor endpoints all return `200` with populated payloads.

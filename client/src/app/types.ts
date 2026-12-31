@@ -1,6 +1,6 @@
 export type RtEvent = {
   file: string | null;
-  status: "clean" | "threat" | "error" | "scanning" | "info";
+  status: "clean" | "threat" | "error" | "info";
   detail: string | null;
   ts: number;
 };
@@ -10,6 +10,9 @@ export type Health = {
   clamav: {
     clamdscanInstalled: boolean;
     freshclamInstalled: boolean;
+    /** null when no known signature folder could be read. */
+    definitionsInstalled: boolean | null;
+    definitionsUpdatedAt: number | null;
     daemonResponding: boolean;
     pingMethod?: string | null;
     pingError?: string | null;
@@ -82,6 +85,14 @@ export type InstallStatus = {
 
 export type CronJob = { id: number; line: string; lineIndex: number };
 
+export type CronPreset = {
+  title: string;
+  desc: string;
+  schedule: string;
+  command: string;
+  comment: string;
+};
+
 export type TerminalLogEntry = {
   label?: string;
   argv?: string[];
@@ -125,6 +136,8 @@ export type ScanStreamState = {
   filesPerSecond?: number | null;
   currentFile: string;
   infectedCount: number;
+  quarantinedCount: number;
+  skippedCount: number;
   scanLines?: ScanLine[];
   stdoutTail?: string;
   exitCode?: number | null;

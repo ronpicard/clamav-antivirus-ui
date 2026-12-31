@@ -1,8 +1,8 @@
 //! Native port of `GET /api/quarantine` — list quarantined files.
 //!
-//! Mirrors `server/index.js` route at line ~3576: ensure the quarantine
-//! directory exists, list non-dotfile entries, return name/path/size/mtime,
-//! sorted by `quarantinedAt` descending.
+//! Mirrors `server/features/quarantine.js`: ensure the quarantine directory
+//! exists, list its entries except OS metadata files, return
+//! name/path/size/mtime, sorted by `quarantinedAt` descending.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,6 +14,9 @@ use serde_json::json;
 
 use super::error::{ApiError, ApiResult};
 use super::state::AppState;
+
+/// Files the OS drops into folders. Any other dotfile is a quarantined item.
+const OS_METADATA_FILES: [&str; 2] = [".DS_Store", ".localized"];
 
 #[derive(Serialize)]
 struct QuarantineEntry {
@@ -41,7 +44,7 @@ async fn list(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value
     })? {
         let name_os = entry.file_name();
         let name = name_os.to_string_lossy().into_owned();
-        if name.starts_with('.') {
+        if OS_METADATA_FILES.contains(&name.as_str()) {
             continue;
         }
         let full = entry.path();
@@ -103,7 +106,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_skips_dotfiles_and_reports_size() {
+    async fn list_skips_os_metadata_and_reports_size() {
         let tmp = tempfile::tempdir().unwrap();
         let state = AppState::for_tests(tmp.path());
         std::fs::create_dir_all(&state.quarantine_dir).unwrap();
@@ -117,6 +120,18 @@ mod tests {
         assert_eq!(items[0]["name"], "evil.bin");
         assert_eq!(items[0]["size"], 5);
         assert!(items[0]["quarantinedAt"].as_f64().unwrap() > 0.0);
+    }
+
+    #[tokio::test]
+    async fn list_shows_quarantined_dotfiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(tmp.path());
+        std::fs::create_dir_all(&state.quarantine_dir).unwrap();
+        std::fs::write(state.quarantine_dir.join(".hidden-malware"), b"x").unwrap();
+
+        let body = list_body(state).await;
+
+        assert_eq!(body["items"][0]["name"], ".hidden-malware");
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { EyeOff, Play, RefreshCw, Square } from "lucide-react";
-import { api } from "../api";
+import { errorText, requestJson } from "../api";
 import { Banner, EmptyState } from "../components";
 import type { Health, RtEvent } from "../types";
 
@@ -21,15 +21,21 @@ export function RealtimePanel({
 
   const fetchStatus = useCallback(async () => {
     try {
-      const r = await api("/api/realtime/status");
-      if (r.ok) {
-        const s = await r.json();
-        setStatus(s);
-      }
-    } catch { /* ignore */ }
+      setStatus(await requestJson<Health["realtimeMonitor"] & object>("/api/realtime/status"));
+    } catch { /* the app shell reports an unreachable helper */ }
   }, []);
 
-  useEffect(() => { void fetchStatus(); }, [fetchStatus]);
+  const fetchEvents = useCallback(async () => {
+    try {
+      const j = await requestJson<{ events: RtEvent[] }>("/api/realtime/events");
+      setEvents(j.events);
+    } catch { /* as above */ }
+  }, []);
+
+  useEffect(() => {
+    void fetchStatus();
+    void fetchEvents();
+  }, [fetchStatus, fetchEvents]);
 
   useEffect(() => {
     if (health?.realtimeMonitor) setStatus(health.realtimeMonitor);
@@ -44,6 +50,8 @@ export function RealtimePanel({
         const m = JSON.parse(ev.data);
         if (m.type === "snapshot") {
           setStatus(m);
+          // Also fills the gap when the browser has just reconnected.
+          void fetchEvents();
           return;
         }
         if (m.type === "stopped") {
@@ -54,15 +62,14 @@ export function RealtimePanel({
           const next = [...prev, m as RtEvent];
           return next.length > 200 ? next.slice(-200) : next;
         });
+        setStatus((prev) =>
+          prev && { ...prev, filesScanned: m.filesScanned, threatsFound: m.threatsFound },
+        );
         if (m.status === "threat") void onRefresh(true);
       } catch { /* ignore */ }
     };
-    es.onerror = () => {
-      es.close();
-      esRef.current = null;
-    };
     return es;
-  }, [fetchStatus, onRefresh]);
+  }, [fetchStatus, fetchEvents, onRefresh]);
 
   useEffect(() => {
     if (status?.running) {
@@ -89,8 +96,7 @@ export function RealtimePanel({
     setMsg(null);
     setEvents([]);
     try {
-      const r = await api("/api/realtime/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-      const j = await r.json();
+      const j = await requestJson<{ ok: boolean; method?: string; error?: string }>("/api/realtime/start", "POST", {});
       if (j.ok) {
         setMsg({ ok: true, text: `Monitoring started (${j.method})` });
         void fetchStatus();
@@ -99,7 +105,7 @@ export function RealtimePanel({
         setMsg({ ok: false, text: j.error || "Failed to start" });
       }
     } catch (e) {
-      setMsg({ ok: false, text: String(e) });
+      setMsg({ ok: false, text: errorText(e) });
     } finally {
       setBusy(false);
     }
@@ -109,8 +115,7 @@ export function RealtimePanel({
     setBusy(true);
     setMsg(null);
     try {
-      const r = await api("/api/realtime/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-      const j = await r.json();
+      const j = await requestJson<{ ok: boolean; error?: string }>("/api/realtime/stop", "POST", {});
       if (j.ok) {
         setMsg({ ok: true, text: "Monitoring stopped" });
         esRef.current?.close();
@@ -121,7 +126,7 @@ export function RealtimePanel({
         setMsg({ ok: false, text: j.error || "Failed to stop" });
       }
     } catch (e) {
-      setMsg({ ok: false, text: String(e) });
+      setMsg({ ok: false, text: errorText(e) });
     } finally {
       setBusy(false);
     }
@@ -223,14 +228,12 @@ export function RealtimePanel({
             const cls =
               evt.status === "threat" ? "scan-log-found"
               : evt.status === "error" ? "scan-log-skip"
-              : evt.status === "scanning" ? "scan-log-info"
               : "scan-log-ok";
             const tag =
               evt.status === "threat" ? "THREAT"
               : evt.status === "error" ? "ERROR"
-              : evt.status === "scanning" ? "SCAN"
               : "OK";
-            const fname = evt.file ? evt.file.split("/").pop() || evt.file : "";
+            const fname = evt.file ? evt.file.split(/[\\/]/).pop() || evt.file : "";
             return (
               <div key={i} className={`scan-log-line ${cls}`} title={evt.file || undefined}>
                 <span className="scan-log-tag">{tag}</span>

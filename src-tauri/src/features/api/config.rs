@@ -1,6 +1,6 @@
 //! Native port of `GET /api/config/:which`.
 //!
-//! Mirrors `server/index.js` § `app.get("/api/config/:which", ...)`:
+//! Mirrors the same route in `server/features/config.js`:
 //! * `:which` MUST be `clamd` or `freshclam`; otherwise `400 Invalid config name`.
 //! * On read failure, `404 { error }`. On success, `{ path, content }`.
 //!
